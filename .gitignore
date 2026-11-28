@@ -1,0 +1,10 @@
+# Ambiente e resíduos da execução local
+.venv/
+venv/
+__pycache__/
+*.pyc
+.DS_Store
+Thumbs.db
+
+# Saída gerada ao rodar o exemplo
+exemplo/video-output/
