@@ -1,0 +1,6 @@
+# Só para publicar.py (publicação opcional)
+requests>=2.31
+# YouTube Data API v3
+google-api-python-client>=2.100
+google-auth-oauthlib>=1.2
+google-auth-httplib2>=0.2
