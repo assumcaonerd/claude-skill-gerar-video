@@ -1,20 +1,31 @@
-# Fotossíntese em dois minutos
-
-<!-- Troque a URL abaixo por um vídeo que você tenha o direito de usar. -->
-https://www.youtube.com/watch?v=SEU_VIDEO_A
-
-## O que vamos ver
-- O papel da luz do sol
-- A produção de oxigênio
-- Por que isso importa para a vida na Terra
+# Fotossíntese em um minuto
+<!-- imagem: floresta tropical -->
 
 A fotossíntese é o processo pelo qual as plantas transformam luz, água e gás carbônico em energia e oxigênio.
 
-## Trecho de apoio
-00:01:20-00:01:45
+## O papel da luz
+![busca: luz do sol nas folhas]
+- A clorofila captura a luz
+- As folhas são painéis solares naturais
 
-- Observe o esquema da folha
+Cada folha funciona como um pequeno painel solar, captando a energia do sol.
+
+<!-- Troque as URLs abaixo por vídeos que você tem o direito de usar. -->
+## Veja na prática
+https://www.youtube.com/watch?v=SEU_VIDEO_A
+00:01:20.500-00:01:25.250
+00:02:03-00:02:07.8
+
+## Um quadro para observar
+quadro 00:01:23.5 por 4s
+
+Repare no detalhe da folha neste momento do vídeo.
+
+## Outro vídeo
+https://youtu.be/SEU_VIDEO_B
+0:45-0:52
 
 ## Para lembrar
+<!-- video: árvores ao vento -->
 
-Sem as plantas, o oxigênio que respiramos não existiria da forma que conhecemos. Cuide das árvores da sua rua e da sua cidade.
+Sem as plantas, o oxigênio que respiramos não existiria. Cuide das árvores da sua cidade.

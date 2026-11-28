@@ -6,7 +6,9 @@ __pycache__/
 .DS_Store
 Thumbs.db
 
-# Saída gerada
+# Saída gerada e fontes baixadas na primeira execução
+fontes/
+scripts/fontes/
 video-output/
 exemplo/video-output/
 

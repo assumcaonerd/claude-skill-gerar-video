@@ -2,3 +2,5 @@ yt-dlp>=2024.8.0
 edge-tts>=6.1.0
 # Opcional: detecção automática de idioma (--idioma auto)
 langdetect>=1.0.9
+# Opcional (pesado): legendas nos cortes do YouTube (--legendar-trechos)
+#   pip install faster-whisper

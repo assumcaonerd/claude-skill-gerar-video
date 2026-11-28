@@ -1,6 +1,10 @@
 #!/usr/bin/env python3
 """Gera um MP4 a partir de um roteiro Markdown (yt-dlp + FFmpeg + edge-tts).
 
+Recursos: narração em vários idiomas, legendas animadas palavra por palavra
+(ASS/libass), imagens ilustrativas com efeito Ken Burns (Pexels/Pixabay),
+cortes precisos de vídeos do YouTube e quadros congelados.
+
 Projeto: https://github.com/assumcaonerd/claude-skill-gerar-video (licença MIT)
 """
 
@@ -9,16 +13,23 @@ from __future__ import annotations
 import argparse
 import asyncio
 import hashlib
+import json
+import math
+import os
 import platform
 import re
 import shutil
+import struct
 import subprocess
 import sys
 import unicodedata
+import urllib.parse
+import urllib.request
 from dataclasses import dataclass, field
 from pathlib import Path
 
-# Claude substitui este caminho pelo .md informado em /gerar-video.
+# Claude substitui este caminho pelo .md informado em /gerar-video
+# (ou use --roteiro caminho/do/roteiro.md).
 DEFAULT_ROTEIRO = Path(r"__ROTEIRO__")
 
 IDIOMA_PADRAO = "pt"
@@ -28,6 +39,9 @@ AUDIO_RATE = 48_000
 COR_FUNDO = "0x12121A"
 DURACAO_MIN_SLIDE = 3.0
 MARGEM_AUDIO = 0.4
+PASTA_SCRIPT = Path(__file__).resolve().parent
+PASTA_FONTES = PASTA_SCRIPT / "fontes"
+USER_AGENT = "claude-skill-gerar-video/2.0 (+https://github.com/assumcaonerd/claude-skill-gerar-video)"
 
 # Voz padrão do edge-tts por idioma (código curto ou BCP-47). Tags que não
 # estão aqui são resolvidas consultando a lista de vozes do edge-tts.
@@ -82,31 +96,51 @@ VOZES_PADRAO = {
     "sw": "sw-KE-RafikiNeural",
 }
 
+TS = r"(?:\d{1,2}:)?\d{1,2}:\d{2}(?:[.,]\d{1,3})?"
 YOUTUBE_RE = re.compile(
     r"https?://(?:www\.|m\.)?(?:youtube\.com/watch\?[^\s)\]>]+|youtu\.be/[^\s)\]>]+|youtube\.com/shorts/[^\s)\]>]+|youtube\.com/embed/[^\s)\]>]+)",
     re.IGNORECASE,
 )
-TEMPO_RE = re.compile(
-    r"(?P<a>(?:\d{1,2}:)?\d{1,2}:\d{2})\s*[-–—]\s*(?P<b>(?:\d{1,2}:)?\d{1,2}:\d{2})"
+TEMPO_RE = re.compile(rf"(?P<a>{TS})\s*[-–—]\s*(?P<b>{TS})")
+QUADRO_RE = re.compile(
+    rf"^(?:quadro|frame|fotograma)\s+(?P<t>{TS})(?:\s+(?:por\s+|for\s+|durante\s+)?(?P<d>\d+(?:[.,]\d+)?)\s*s)?\s*$",
+    re.IGNORECASE,
 )
+FONTE_LOCAL_RE = re.compile(r"^(?:fonte|source|v[íi]deo)\s*:\s*(?P<p>.+\.(?:mp4|mkv|mov|webm|m4v))\s*$", re.IGNORECASE)
+BUSCA_COMENT_RE = re.compile(r"<!--\s*(?P<k>imagem|image|imagen|v[íi]deo)\s*:\s*(?P<q>.*?)\s*-->", re.IGNORECASE | re.DOTALL)
+BUSCA_MD_RE = re.compile(r"!\[\s*(?:busca|buscar|search|b[úu]squeda)\s*:\s*(?P<q>[^\]]+)\]", re.IGNORECASE)
+IMG_LOCAL_RE = re.compile(r"!\[[^\]]*\]\((?P<p>[^)\s]+\.(?:png|jpe?g|webp))\)", re.IGNORECASE)
 HEADING_RE = re.compile(r"^(#{1,6})\s+(.+?)\s*$")
 FRONTMATTER_RE = re.compile(r"^---\s*\n.*?\n---\s*\n", re.DOTALL)
 COMENTARIO_RE = re.compile(r"<!--.*?-->", re.DOTALL)
+MARCA_BUSCA = "@@BUSCA@@"
 
 
 @dataclass
 class Segmento:
-    tipo: str  # "corte" ou "slide"
+    tipo: str  # "slide", "corte" ou "quadro"
     titulo: str = ""
     inicio: str | None = None
     fim: str | None = None
     textos: list[str] = field(default_factory=list)
     narracao: str = ""
+    fonte: str | None = None  # URL do YouTube ou caminho de vídeo local
+    tempo: str | None = None  # instante do quadro
+    duracao_quadro: float | None = None
+    busca: str | None = None
+    busca_tipo: str = "imagem"
+    imagem_local: Path | None = None
 
 
 def erro(msg: str, codigo: int = 1) -> None:
     print(f"Erro: {msg}", file=sys.stderr)
     raise SystemExit(codigo)
+
+
+def aviso(msg: str, _vistos: set[str] = set()) -> None:  # noqa: B006
+    if msg not in _vistos:
+        _vistos.add(msg)
+        print(f"Aviso: {msg}")
 
 
 def exigir_ffmpeg() -> None:
@@ -129,20 +163,42 @@ def analisar_resolucao(valor: str) -> tuple[int, int]:
     return largura, altura
 
 
+def normalizar_ts(ts: str) -> str:
+    return ts.replace(",", ".")
+
+
 def para_segundos(ts: str) -> float:
-    partes = [int(p) for p in ts.split(":")]
-    if len(partes) == 2:
-        return partes[0] * 60 + partes[1]
-    if len(partes) == 3:
-        return partes[0] * 3600 + partes[1] * 60 + partes[2]
+    partes = normalizar_ts(ts).split(":")
+    try:
+        valores = [float(p) for p in partes]
+    except ValueError:
+        erro(f"Minutagem inválida: {ts}")
+    if len(valores) == 2:
+        return valores[0] * 60 + valores[1]
+    if len(valores) == 3:
+        return valores[0] * 3600 + valores[1] * 60 + valores[2]
     erro(f"Minutagem inválida: {ts}")
     return 0.0
 
 
 def ff_path(caminho: Path) -> str:
-    """Escapa um caminho para uso dentro de filtros do FFmpeg (drawtext)."""
+    """Escapa um caminho para uso dentro de filtros do FFmpeg."""
     texto = caminho.resolve().as_posix()
     return texto.replace("\\", "\\\\").replace("'", r"\'").replace(":", r"\:")
+
+
+def baixar_url(url: str, destino: Path, cabecalhos: dict | None = None, timeout: int = 60) -> None:
+    pedido = urllib.request.Request(url, headers={"User-Agent": USER_AGENT, **(cabecalhos or {})})
+    temp = destino.with_suffix(destino.suffix + ".part")
+    with urllib.request.urlopen(pedido, timeout=timeout) as resp, temp.open("wb") as f:
+        shutil.copyfileobj(resp, f)
+    temp.replace(destino)
+
+
+def obter_json(url: str, cabecalhos: dict | None = None) -> dict:
+    pedido = urllib.request.Request(url, headers={"User-Agent": USER_AGENT, **(cabecalhos or {})})
+    with urllib.request.urlopen(pedido, timeout=30) as resp:
+        return json.loads(resp.read().decode("utf-8"))
 
 
 # --------------------------------------------------------------------------
@@ -181,7 +237,7 @@ def detectar_idioma(texto: str) -> str:
     try:
         from langdetect import DetectorFactory, detect
     except ImportError:
-        print("Aviso: langdetect não instalado; usando pt. Rode: pip install langdetect")
+        aviso("langdetect não instalado; usando pt. Rode: pip install langdetect")
         return IDIOMA_PADRAO
     DetectorFactory.seed = 0
     try:
@@ -331,6 +387,72 @@ def encontrar_fonte(escrita: str, idioma: str) -> str | None:
 
 
 # --------------------------------------------------------------------------
+# Fontes profissionais (Google Fonts, licença SIL OFL 1.1)
+# --------------------------------------------------------------------------
+
+_GF = "https://raw.githubusercontent.com/google/fonts/main/ofl"
+FONTES_PRO = {
+    # chave: (arquivo, família para o libass, URL da fonte, URL da licença OFL)
+    "poppins": ("Poppins-ExtraBold.ttf", "Poppins ExtraBold", f"{_GF}/poppins/Poppins-ExtraBold.ttf", f"{_GF}/poppins/OFL.txt"),
+    "poppins-semibold": ("Poppins-SemiBold.ttf", "Poppins SemiBold", f"{_GF}/poppins/Poppins-SemiBold.ttf", f"{_GF}/poppins/OFL.txt"),
+    "montserrat": ("Montserrat-ExtraBold.ttf", "Montserrat ExtraBold",
+                   "https://raw.githubusercontent.com/JulietaUla/Montserrat/master/fonts/ttf/Montserrat-ExtraBold.ttf",
+                   "https://raw.githubusercontent.com/JulietaUla/Montserrat/master/OFL.txt"),
+    "bebas": ("BebasNeue-Regular.ttf", "Bebas Neue", f"{_GF}/bebasneue/BebasNeue-Regular.ttf", f"{_GF}/bebasneue/OFL.txt"),
+    "anton": ("Anton-Regular.ttf", "Anton", f"{_GF}/anton/Anton-Regular.ttf", f"{_GF}/anton/OFL.txt"),
+}
+
+
+def garantir_fonte_pro(chave: str) -> Path | None:
+    """Baixa a fonte (e a licença OFL) para ./fontes na primeira execução."""
+    if chave not in FONTES_PRO:
+        return None
+    arquivo, _familia, url, url_licenca = FONTES_PRO[chave]
+    PASTA_FONTES.mkdir(parents=True, exist_ok=True)
+    destino = PASTA_FONTES / arquivo
+    licenca = PASTA_FONTES / f"OFL-{arquivo.split('-')[0]}.txt"
+    try:
+        if not destino.is_file():
+            print(f"Baixando a fonte {arquivo} (Google Fonts, licença OFL)...")
+            baixar_url(url, destino)
+        if not licenca.is_file():
+            baixar_url(url_licenca, licenca)
+    except Exception as exc:  # noqa: BLE001
+        aviso(f"não foi possível baixar a fonte {arquivo} ({exc}); usando fontes do sistema.")
+        return destino if destino.is_file() else None
+    return destino
+
+
+def familia_da_fonte(caminho: Path) -> str | None:
+    """Lê o nome da família (tabela 'name') de um .ttf/.otf/.ttc."""
+    try:
+        dados = caminho.read_bytes()
+        deslocamento = 0
+        if dados[:4] == b"ttcf":
+            deslocamento = struct.unpack(">I", dados[12:16])[0]
+        num_tabelas = struct.unpack(">H", dados[deslocamento + 4:deslocamento + 6])[0]
+        for i in range(num_tabelas):
+            reg = deslocamento + 12 + 16 * i
+            tag, _chk, off, _tam = struct.unpack(">4sIII", dados[reg:reg + 16])
+            if tag != b"name":
+                continue
+            _fmt, contagem, base = struct.unpack(">HHH", dados[off:off + 6])
+            achados = {}
+            for j in range(contagem):
+                r = off + 6 + 12 * j
+                plat, enc, _lang, nome_id, comp, desl = struct.unpack(">HHHHHH", dados[r:r + 12])
+                if nome_id not in (1, 4):
+                    continue
+                bruto = dados[off + base + desl: off + base + desl + comp]
+                texto = bruto.decode("utf-16-be", "ignore") if plat in (0, 3) else bruto.decode("latin-1", "ignore")
+                achados.setdefault(nome_id, texto)
+            return achados.get(1) or achados.get(4)
+    except Exception:  # noqa: BLE001
+        return None
+    return None
+
+
+# --------------------------------------------------------------------------
 # Utilidades de FFmpeg
 # --------------------------------------------------------------------------
 
@@ -406,20 +528,18 @@ def quebrar(texto: str, largura: int) -> str:
 # --------------------------------------------------------------------------
 
 def limpar_markdown(texto: str) -> str:
-    texto = FRONTMATTER_RE.sub("", texto, count=1)
-    texto = COMENTARIO_RE.sub("", texto)
-    return re.sub(r"`{3}.*?`{3}", "", texto, flags=re.DOTALL)
+    texto = FRONTMATTER_RE.sub("", texto.replace("\r\n", "\n"), count=1)
+    texto = re.sub(r"`{3}.*?`{3}", "", texto, flags=re.DOTALL)
+    # Comentários de busca viram marcadores; os demais comentários são removidos.
+    texto = BUSCA_COMENT_RE.sub(
+        lambda m: f"\n{MARCA_BUSCA}{'video' if m.group('k').lower().startswith('v') else 'imagem'}|{m.group('q')}\n",
+        texto)
+    return COMENTARIO_RE.sub("", texto)
 
 
-def extrair_url(texto: str) -> str | None:
-    encontrado = YOUTUBE_RE.search(texto)
-    return encontrado.group(0).rstrip(").,;") if encontrado else None
-
-
-def parsear_roteiro(texto: str) -> tuple[str | None, list[Segmento]]:
-    texto = limpar_markdown(texto)
-    url = extrair_url(texto)
-    linhas = texto.replace("\r\n", "\n").split("\n")
+def parsear_roteiro(texto: str, base: Path | None = None) -> list[Segmento]:
+    base = base or Path.cwd()
+    linhas = limpar_markdown(texto).split("\n")
 
     secoes: list[tuple[str, list[str]]] = [("", [])]
     for linha in linhas:
@@ -430,11 +550,15 @@ def parsear_roteiro(texto: str) -> tuple[str | None, list[Segmento]]:
             secoes[-1][1].append(linha)
 
     segmentos: list[Segmento] = []
+    fonte_atual: str | None = None
     for titulo, corpo in secoes:
-        tempos: list[tuple[str, str]] = []
+        itens: list[tuple] = []  # ("corte", a, b, fonte) ou ("quadro", t, dur, fonte)
         bullets: list[str] = []
         paragrafos: list[str] = []
         atual: list[str] = []
+        busca: str | None = None
+        busca_tipo = "imagem"
+        imagem_local: Path | None = None
 
         def fechar_paragrafo() -> None:
             if atual:
@@ -443,12 +567,43 @@ def parsear_roteiro(texto: str) -> tuple[str | None, list[Segmento]]:
 
         for linha in corpo:
             stripped = linha.strip()
-            if YOUTUBE_RE.search(stripped):
+            if stripped.startswith(MARCA_BUSCA):
+                busca_tipo, busca = stripped[len(MARCA_BUSCA):].split("|", 1)
+                busca = busca.strip() or None
                 continue
-            if TEMPO_RE.fullmatch(stripped):
+            url = YOUTUBE_RE.search(stripped)
+            if url:
                 fechar_paragrafo()
-                m = TEMPO_RE.fullmatch(stripped)
-                tempos.append((m.group("a"), m.group("b")))
+                fonte_atual = url.group(0).rstrip(").,;")
+                continue
+            m = FONTE_LOCAL_RE.match(stripped)
+            if m:
+                fechar_paragrafo()
+                caminho = Path(m.group("p").strip().strip("\"'")).expanduser()
+                fonte_atual = str(caminho if caminho.is_absolute() else (base / caminho).resolve())
+                continue
+            m = BUSCA_MD_RE.search(stripped)
+            if m:
+                busca, busca_tipo = m.group("q").strip(), "imagem"
+                stripped = BUSCA_MD_RE.sub("", stripped).strip()
+            m = IMG_LOCAL_RE.search(stripped)
+            if m:
+                caminho = Path(m.group("p")).expanduser()
+                imagem_local = caminho if caminho.is_absolute() else (base / caminho).resolve()
+                stripped = IMG_LOCAL_RE.sub("", stripped).strip()
+            if not stripped:
+                fechar_paragrafo()
+                continue
+            m = TEMPO_RE.fullmatch(stripped)
+            if m:
+                fechar_paragrafo()
+                itens.append(("corte", normalizar_ts(m.group("a")), normalizar_ts(m.group("b")), fonte_atual))
+                continue
+            m = QUADRO_RE.match(stripped)
+            if m:
+                fechar_paragrafo()
+                dur = float(m.group("d").replace(",", ".")) if m.group("d") else None
+                itens.append(("quadro", normalizar_ts(m.group("t")), dur, fonte_atual))
                 continue
             if stripped.startswith(("- ", "* ", "+ ")):
                 fechar_paragrafo()
@@ -458,23 +613,30 @@ def parsear_roteiro(texto: str) -> tuple[str | None, list[Segmento]]:
                 fechar_paragrafo()
                 bullets.append(re.sub(r"^\d+[.)]\s+", "", stripped).strip())
                 continue
-            if not stripped:
-                fechar_paragrafo()
-                continue
             atual.append(stripped)
         fechar_paragrafo()
 
         narracao = " ".join(paragrafos).strip()
-        if not tempos and not bullets and not narracao and not titulo:
+        if not itens and not bullets and not narracao and not titulo and not imagem_local:
             continue
-        if tempos:
-            for inicio, fim in tempos:
-                if para_segundos(fim) <= para_segundos(inicio):
-                    erro(f"A minutagem {inicio}-{fim} é inválida (o fim deve ser depois do início).")
-                segmentos.append(Segmento("corte", titulo, inicio, fim, bullets[:], narracao))
-        else:
-            segmentos.append(Segmento("slide", titulo, textos=bullets[:], narracao=narracao))
-    return url, segmentos
+        if not itens:
+            segmentos.append(Segmento("slide", titulo, textos=bullets[:], narracao=narracao, busca=busca,
+                                      busca_tipo=busca_tipo, imagem_local=imagem_local))
+            continue
+        narracao_usada = False
+        for item in itens:
+            if item[0] == "corte":
+                _, a, b, fonte = item
+                if para_segundos(b) <= para_segundos(a):
+                    erro(f"A minutagem {a}-{b} é inválida (o fim deve ser depois do início).")
+                segmentos.append(Segmento("corte", titulo, a, b, bullets[:], "", fonte=fonte))
+            else:
+                _, t, dur, fonte = item
+                segmentos.append(Segmento("quadro", titulo, textos=bullets[:],
+                                          narracao="" if narracao_usada else narracao,
+                                          fonte=fonte, tempo=t, duracao_quadro=dur))
+                narracao_usada = True
+    return segmentos
 
 
 def montar_texto_slide(seg: Segmento, colunas: int) -> str:
@@ -487,17 +649,30 @@ def montar_texto_slide(seg: Segmento, colunas: int) -> str:
 
 
 # --------------------------------------------------------------------------
-# Narração e downloads
+# Narração (com tempo de cada palavra) e transcrição opcional
 # --------------------------------------------------------------------------
 
-def sintetizar(texto: str, destino: Path, voz: str) -> None:
+def sintetizar(texto: str, destino: Path, voz: str) -> list[tuple[float, float, str]]:
+    """Gera o MP3 e devolve [(início, fim, palavra)] a partir do WordBoundary."""
     try:
         import edge_tts
     except ImportError:
         erro("O pacote edge-tts não está instalado. Ative o venv e rode: pip install -r requirements.txt")
 
+    palavras: list[tuple[float, float, str]] = []
+
     async def _gerar() -> None:
-        await edge_tts.Communicate(texto, voz).save(str(destino))
+        try:
+            comunicador = edge_tts.Communicate(texto, voz, boundary="WordBoundary")
+        except TypeError:  # edge-tts < 7 já emite WordBoundary por padrão
+            comunicador = edge_tts.Communicate(texto, voz)
+        with destino.open("wb") as f:
+            async for parte in comunicador.stream():
+                if parte["type"] == "audio":
+                    f.write(parte["data"])
+                elif parte["type"] == "WordBoundary":
+                    inicio = parte["offset"] / 10_000_000
+                    palavras.append((inicio, inicio + parte["duration"] / 10_000_000, parte["text"]))
 
     try:
         asyncio.run(_gerar())
@@ -505,33 +680,289 @@ def sintetizar(texto: str, destino: Path, voz: str) -> None:
         if destino.exists():
             destino.unlink()
         erro(f"Falha ao gerar a narração com edge-tts. Confira a internet e o nome da voz ({voz}). Detalhe: {exc}")
+    return palavras
 
 
-def _yt_base() -> list[str]:
-    return [sys.executable, "-m", "yt_dlp", "--quiet", "--no-warnings", "--no-playlist",
-            "-f", "bv*+ba/b", "--merge-output-format", "mp4"]
+def narrar_com_cache(texto: str, trabalho: Path, voz: str, forcar: bool) -> tuple[Path, list]:
+    digest = hashlib.sha256(f"{voz}\n{texto}".encode("utf-8")).hexdigest()[:12]
+    audio = trabalho / f"narracao_{digest}.mp3"
+    tempos = trabalho / f"narracao_{digest}.json"
+    if not forcar and audio.is_file() and audio.stat().st_size > 0 and tempos.is_file():
+        return audio, json.loads(tempos.read_text(encoding="utf-8"))
+    palavras = sintetizar(texto, audio, voz)
+    tempos.write_text(json.dumps(palavras, ensure_ascii=False), encoding="utf-8")
+    return audio, palavras
 
 
-def baixar_fonte(url: str, destino: Path, forcar: bool) -> None:
+_MODELO_WHISPER = None
+
+
+def transcrever(origem: Path, inicio: str | None, fim: str | None, trabalho: Path, idioma: str,
+                modelo: str) -> list[tuple[float, float, str]]:
+    """Transcrição local opcional com faster-whisper (tempo de cada palavra)."""
+    global _MODELO_WHISPER
+    try:
+        from faster_whisper import WhisperModel
+    except ImportError:
+        aviso("--legendar-trechos precisa do faster-whisper: pip install faster-whisper")
+        return []
+    wav = trabalho / f"trecho_{hashlib.sha1(f'{origem}{inicio}{fim}'.encode()).hexdigest()[:10]}.wav"
+    cmd = ["ffmpeg", "-y", "-loglevel", "error"]
+    if inicio:
+        cmd += ["-ss", inicio]
+    if fim:
+        cmd += ["-to", fim]
+    cmd += ["-i", str(origem), "-vn", "-ac", "1", "-ar", "16000", str(wav)]
+    rodar(cmd, "A extração de áudio para transcrição")
+    if _MODELO_WHISPER is None:
+        print(f"Carregando o modelo faster-whisper '{modelo}' (a primeira vez baixa o modelo)...")
+        _MODELO_WHISPER = WhisperModel(modelo, device="cpu", compute_type="int8")
+    lingua = None if idioma.lower() == "auto" else idioma.split("-")[0].lower()
+    try:
+        # O áudio já sai do FFmpeg em 16 kHz mono; entregamos as amostras prontas
+        # (evita depender do PyAV, que muda de API com frequência).
+        import wave
+
+        import numpy as np
+        with wave.open(str(wav), "rb") as w:
+            amostras = np.frombuffer(w.readframes(w.getnframes()), dtype=np.int16).astype(np.float32) / 32768.0
+        segmentos, _info = _MODELO_WHISPER.transcribe(amostras, word_timestamps=True, language=lingua,
+                                                      vad_filter=True)
+        return [(w.start, w.end, w.word.strip()) for s in segmentos for w in (s.words or []) if w.word.strip()]
+    except Exception as exc:  # noqa: BLE001
+        aviso(f"a transcrição com faster-whisper falhou ({exc}); o trecho fica sem legenda.")
+        return []
+
+
+# --------------------------------------------------------------------------
+# Legendas animadas (ASS / libass)
+# --------------------------------------------------------------------------
+
+ESTILOS_LEGENDA = {
+    # fonte, tamanho (fração do lado menor), maiúsculas, palavras por bloco,
+    # contorno, sombra, caixa de fundo, efeito pop, cor de destaque padrão
+    "tiktok": dict(fonte="poppins", tamanho=0.13, maiusculas=True, palavras=3, contorno=6, sombra=2,
+                   caixa=False, pop=True, destaque="#FFE600"),
+    "impacto": dict(fonte="anton", tamanho=0.15, maiusculas=True, palavras=2, contorno=7, sombra=3,
+                    caixa=False, pop=True, destaque="#00E5FF"),
+    "classico": dict(fonte="poppins-semibold", tamanho=0.075, maiusculas=False, palavras=7, contorno=14,
+                     sombra=0, caixa=True, pop=False, destaque="#FFD54A"),
+    "minimal": dict(fonte="montserrat", tamanho=0.07, maiusculas=False, palavras=5, contorno=2, sombra=1,
+                    caixa=False, pop=False, destaque="#4FC3F7"),
+}
+
+
+def cor_ass(hex_cor: str, alfa: int = 0) -> str:
+    h = hex_cor.strip().lstrip("#")
+    if not re.fullmatch(r"[0-9a-fA-F]{6}", h):
+        erro(f"Cor inválida: {hex_cor}. Use o formato #RRGGBB, ex.: #FFE600")
+    r, g, b = h[0:2], h[2:4], h[4:6]
+    return f"&H{alfa:02X}{b}{g}{r}".upper()
+
+
+def _seg_ass(t: float) -> str:
+    t = max(0.0, t)
+    h = int(t // 3600)
+    m = int((t % 3600) // 60)
+    s = t % 60
+    return f"{h}:{m:02d}:{s:05.2f}"
+
+
+def _limpa_ass(texto: str) -> str:
+    return texto.replace("\\", "/").replace("{", "(").replace("}", ")").replace("\n", " ")
+
+
+def gerar_ass(palavras: list, largura: int, altura: int, estilo: dict, familia: str, cor: str,
+              destino: Path, duracao_total: float) -> Path | None:
+    palavras = [(float(a), float(b), str(t)) for a, b, t in palavras if str(t).strip()]
+    if not palavras:
+        return None
+    vertical = altura > largura
+    menor = min(largura, altura)
+    tamanho = max(24, int(menor * estilo["tamanho"]))
+    if sum(largura_visual(c) == 2 for _a, _b, t in palavras for c in t) > len(palavras):
+        tamanho = int(tamanho * 0.7)  # ideogramas são largos
+    margem_v = int(altura * (0.24 if vertical else 0.09))
+    margem_h = int(largura * 0.07)
+    destaque = cor_ass(cor)
+    branco, preto = "&H00FFFFFF", "&H00000000"
+    fundo = "&H80000000" if estilo["caixa"] else "&H64000000"
+    borda = 4 if estilo["caixa"] else 1  # 4 = uma caixa por linha (libass >= 0.17; versões antigas usam contorno)
+    cab = [
+        "[Script Info]", "ScriptType: v4.00+", f"PlayResX: {largura}", f"PlayResY: {altura}",
+        "WrapStyle: 0", "ScaledBorderAndShadow: yes", "",
+        "[V4+ Styles]",
+        "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, "
+        "Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, "
+        "MarginL, MarginR, MarginV, Encoding",
+        f"Style: Legenda,{familia},{tamanho},{branco},{destaque},{fundo if estilo['caixa'] else preto},{fundo},0,0,0,0,"
+        f"100,100,1,0,{borda},{estilo['contorno']},{estilo['sombra']},2,{margem_h},{margem_h},{margem_v},1",
+        "", "[Events]", "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text",
+    ]
+    # Agrupa em blocos curtos; pausas longas também quebram o bloco.
+    por_bloco = estilo["palavras"]
+    cjk = sum(largura_visual(c) == 2 for _a, _b, t in palavras for c in t) > len(palavras)
+    # Largura útil da linha em "unidades visuais" (um ideograma CJK conta 2).
+    limite_linha = max(6, int((largura - 2 * margem_h) / (tamanho * 0.5)))
+
+    def larg(txt: str) -> int:
+        return sum(largura_visual(c) for c in txt)
+
+    blocos: list[list[tuple[float, float, str]]] = [[]]
+    for p in palavras:
+        atual_larg = sum(larg(x[2]) for x in blocos[-1])
+        cheio = (atual_larg + larg(p[2]) > 2 * limite_linha) if cjk else len(blocos[-1]) >= por_bloco
+        if blocos[-1] and (cheio or p[0] - blocos[-1][-1][1] > 0.6):
+            blocos.append([])
+        blocos[-1].append(p)
+    eventos = []
+    for bi, bloco in enumerate(blocos):
+        prox_bloco = blocos[bi + 1][0][0] if bi + 1 < len(blocos) else duracao_total
+        for wi, (inicio, fim, _t) in enumerate(bloco):
+            fim_evento = bloco[wi + 1][0] if wi + 1 < len(bloco) else min(max(fim + 0.25, fim), prox_bloco)
+            if fim_evento <= inicio:
+                fim_evento = inicio + 0.05
+            partes = []
+            texto_ev = ""
+            larg_linha = 0
+            for wj, (_a, _b, palavra) in enumerate(bloco):
+                txt = _limpa_ass(palavra.upper() if estilo["maiusculas"] else palavra)
+                if wj == wi:
+                    efeito = f"\\c{destaque}"
+                    if estilo["pop"]:
+                        efeito += "\\fscx80\\fscy80\\t(0,90,\\fscx118\\fscy118)\\t(90,170,\\fscx100\\fscy100)"
+                    peca = f"{{{efeito}}}{txt}{{\\r}}"
+                else:
+                    peca = txt
+                # Sem espaço entre palavras de escritas CJK (japonês, chinês).
+                junta = partes and largura_visual(bloco[wj - 1][2][-1:] or "a") == 2 and largura_visual(palavra[:1] or "a") == 2
+                if cjk and partes and larg_linha + larg(palavra) > limite_linha:
+                    texto_ev += "\\N"  # o libass não quebra linha sem espaços
+                    larg_linha, junta = 0, True
+                texto_ev += ("" if junta or not partes else " ") + peca
+                larg_linha += larg(palavra)
+                partes.append(peca)
+            eventos.append(f"Dialogue: 0,{_seg_ass(inicio)},{_seg_ass(fim_evento)},Legenda,,0,0,0,,{texto_ev}")
+    destino.write_text("\n".join(cab + eventos) + "\n", encoding="utf-8")
+    return destino
+
+
+# --------------------------------------------------------------------------
+# Imagens e vídeos ilustrativos (Pexels / Pixabay)
+# --------------------------------------------------------------------------
+
+LOCALES_PEXELS = {"pt": "pt-BR", "en": "en-US", "es": "es-ES", "fr": "fr-FR", "it": "it-IT", "de": "de-DE",
+                  "ja": "ja-JP", "zh": "zh-CN", "ko": "ko-KR", "ru": "ru-RU", "nl": "nl-NL", "pl": "pl-PL",
+                  "tr": "tr-TR", "sv": "sv-SE", "cs": "cs-CZ", "id": "id-ID", "uk": "uk-UA", "el": "el-GR",
+                  "th": "th-TH", "vi": "vi-VN", "da": "da-DK", "fi": "fi-FI", "nb": "nb-NO", "hu": "hu-HU"}
+
+
+def escolher_provedor(preferido: str) -> str | None:
+    if preferido in ("pexels", "auto") and os.environ.get("PEXELS_API_KEY"):
+        return "pexels"
+    if preferido in ("pixabay", "auto") and os.environ.get("PIXABAY_API_KEY"):
+        return "pixabay"
+    return None
+
+
+def buscar_ilustracao(termo: str, tipo: str, vertical: bool, idioma: str, provedor: str,
+                      cache: Path, largura: int) -> tuple[Path, str] | None:
+    chave = hashlib.sha1(f"{provedor}|{tipo}|{vertical}|{termo.lower()}".encode()).hexdigest()[:14]
+    meta = cache / f"{chave}.json"
+    if meta.is_file():
+        dados = json.loads(meta.read_text(encoding="utf-8"))
+        if Path(dados["arquivo"]).is_file():
+            return Path(dados["arquivo"]), dados["credito"]
+    base = idioma.split("-")[0].lower()
+    q = urllib.parse.quote(termo)
+    try:
+        if provedor == "pexels":
+            cab = {"Authorization": os.environ["PEXELS_API_KEY"]}
+            orient = "portrait" if vertical else "landscape"
+            loc = LOCALES_PEXELS.get(base, "en-US")
+            if tipo == "video":
+                d = obter_json(f"https://api.pexels.com/videos/search?query={q}&orientation={orient}&per_page=3&locale={loc}", cab)
+                if not d.get("videos"):
+                    return None
+                v = d["videos"][0]
+                arquivos = [f for f in v["video_files"] if f.get("file_type") == "video/mp4" and f.get("width")]
+                arquivos.sort(key=lambda f: abs(min(f["width"], f["height"]) - min(largura, 1080)))
+                url, credito = arquivos[0]["link"], f"Vídeo: {v['user']['name']} / Pexels — {v['url']}"
+                ext = ".mp4"
+            else:
+                d = obter_json(f"https://api.pexels.com/v1/search?query={q}&orientation={orient}&per_page=3&locale={loc}", cab)
+                if not d.get("photos"):
+                    return None
+                f = d["photos"][0]
+                url, credito = f["src"]["large2x"], f"Foto: {f['photographer']} / Pexels — {f['url']}"
+                ext = ".jpg"
+        else:
+            chave_api = os.environ["PIXABAY_API_KEY"]
+            orient = "vertical" if vertical else "horizontal"
+            lang = base if base in {"pt", "en", "es", "fr", "it", "de", "ja", "zh", "ko", "ru", "nl", "pl", "tr", "sv", "cs", "id", "fi", "hu", "da", "no", "vi", "th", "bg", "ro", "el", "sk"} else "en"
+            if tipo == "video":
+                d = obter_json(f"https://pixabay.com/api/videos/?key={chave_api}&q={q}&per_page=3&safesearch=true&lang={lang}")
+                if not d.get("hits"):
+                    return None
+                h = d["hits"][0]
+                url, credito, ext = h["videos"]["medium"]["url"], f"Vídeo: {h['user']} / Pixabay — {h['pageURL']}", ".mp4"
+            else:
+                d = obter_json(f"https://pixabay.com/api/?key={chave_api}&q={q}&image_type=photo&orientation={orient}&per_page=3&safesearch=true&lang={lang}")
+                if not d.get("hits"):
+                    return None
+                h = d["hits"][0]
+                url, credito, ext = h["largeImageURL"], f"Imagem: {h['user']} / Pixabay — {h['pageURL']}", ".jpg"
+        arquivo = cache / f"{chave}{ext}"
+        baixar_url(url, arquivo, timeout=120)
+    except Exception as exc:  # noqa: BLE001
+        aviso(f"falha ao buscar ilustração para '{termo}' ({exc}); usando fundo liso.")
+        return None
+    meta.write_text(json.dumps({"arquivo": str(arquivo), "credito": credito, "termo": termo}, ensure_ascii=False),
+                    encoding="utf-8")
+    return arquivo, credito
+
+
+# --------------------------------------------------------------------------
+# YouTube / vídeos-fonte
+# --------------------------------------------------------------------------
+
+def id_fonte(fonte: str) -> str:
+    m = re.search(r"(?:v=|youtu\.be/|shorts/|embed/)([A-Za-z0-9_-]{6,})", fonte)
+    return m.group(1) if m else hashlib.sha1(fonte.encode()).hexdigest()[:10]
+
+
+def eh_local(fonte: str) -> bool:
+    return not fonte.lower().startswith(("http://", "https://"))
+
+
+def _yt_base(cookies: str | None) -> list[str]:
+    cmd = [sys.executable, "-m", "yt_dlp", "--quiet", "--no-warnings", "--no-playlist",
+           "-f", "bv*[height<=1080]+ba/b[height<=1080]/bv*+ba/b", "--merge-output-format", "mp4"]
+    if cookies:
+        cmd += ["--cookies-from-browser", cookies]
+    return cmd
+
+
+def baixar_fonte(url: str, destino: Path, forcar: bool, cookies: str | None) -> None:
     if destino.is_file() and destino.stat().st_size > 0 and not forcar:
         print(f"Usando cache local: {destino.name}")
         return
     if destino.exists():
         destino.unlink()
-    print("Baixando o vídeo-fonte com yt-dlp...")
-    rodar([*_yt_base(), "-o", str(destino), url], "O download com yt-dlp")
+    print(f"Baixando o vídeo-fonte com yt-dlp ({url})...")
+    rodar([*_yt_base(cookies), "-o", str(destino), url], "O download com yt-dlp")
     if not destino.is_file() or destino.stat().st_size == 0:
-        erro("O yt-dlp terminou, mas fonte.mp4 não foi criado. Atualize o yt-dlp (pip install -U yt-dlp).")
+        erro("O yt-dlp terminou, mas o vídeo não foi criado. Atualize o yt-dlp (pip install -U yt-dlp).")
 
 
-def baixar_trecho(url: str, inicio: str, fim: str, destino: Path, forcar: bool) -> None:
+def baixar_trecho(url: str, inicio: str, fim: str, destino: Path, forcar: bool, cookies: str | None) -> None:
     if destino.is_file() and destino.stat().st_size > 0 and not forcar:
         print(f"Usando cache do trecho {inicio}-{fim}")
         return
     if destino.exists():
         destino.unlink()
-    print(f"Baixando só o trecho {inicio}-{fim}...")
-    rodar([*_yt_base(), "--force-keyframes-at-cuts", "--download-sections", f"*{inicio}-{fim}",
+    print(f"Baixando só o trecho {inicio}-{fim} (cortes precisos)...")
+    rodar([*_yt_base(cookies), "--force-keyframes-at-cuts", "--download-sections", f"*{inicio}-{fim}",
            "-o", str(destino), url], f"O download do trecho {inicio}-{fim}")
 
 
@@ -539,42 +970,80 @@ def baixar_trecho(url: str, inicio: str, fim: str, destino: Path, forcar: bool) 
 # Renderização
 # --------------------------------------------------------------------------
 
-def filtro_video(largura: int, altura: int, texto_path: Path | None, fonte: str | None,
-                 centralizar: bool = True) -> str:
-    base = (
-        f"scale={largura}:{altura}:force_original_aspect_ratio=decrease,"
-        f"pad={largura}:{altura}:(ow-iw)/2:(oh-ih)/2,setsar=1,fps={FPS},format=yuv420p"
-    )
-    if texto_path is None:
-        return base
-    fs = max(28, altura // 22)
-    # Slides: texto no centro. Cortes: texto embaixo, para não cobrir o vídeo.
-    y = "(h-text_h)/2" if centralizar else f"h-text_h-{max(80, altura // 8)}"
-    partes = [
-        f"textfile='{ff_path(texto_path)}'", "reload=0", f"fontsize={fs}", "fontcolor=white",
-        "line_spacing=14", "x=(w-text_w)/2", f"y={y}", "box=1", "boxcolor=black@0.55", "boxborderw=20",
-    ]
-    if fonte:
-        partes.insert(0, f"fontfile='{ff_path(Path(fonte))}'")
-    return f"{base},drawtext=" + ":".join(partes)
+SAIDA_PADRAO = ["-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-pix_fmt", "yuv420p", "-c:a", "aac",
+                "-ar", str(AUDIO_RATE), "-ac", "2", "-b:a", "192k", "-movflags", "+faststart"]
 
 
-SAIDA_PADRAO = ["-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-c:a", "aac",
-                "-ar", str(AUDIO_RATE), "-ac", "2", "-b:a", "192k", "-shortest", "-movflags", "+faststart"]
+def filtro_ken_burns(largura: int, altura: int, quadros: int, variante: int) -> str:
+    zmax = 1.18
+    passo = (zmax - 1.0) / max(quadros, 1)
+    pre = (f"scale={largura * 2}:{altura * 2}:force_original_aspect_ratio=increase,"
+           f"crop={largura * 2}:{altura * 2},")
+    if variante % 3 == 0:  # aproxima no centro
+        zp = f"z='min(zoom+{passo:.6f},{zmax})':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)'"
+    elif variante % 3 == 1:  # afasta
+        zp = f"z='if(eq(on,0),{zmax},max(zoom-{passo:.6f},1.0))':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)'"
+    else:  # panorâmica lateral com leve zoom
+        zp = f"z='{(zmax + 1) / 2:.3f}':x='(iw-iw/zoom)*on/{max(quadros, 1)}':y='ih/2-(ih/zoom/2)'"
+    return pre + f"zoompan={zp}:d={quadros}:s={largura}x{altura}:fps={FPS}"
 
 
-def renderizar_slide(destino: Path, largura: int, altura: int, dur: float, audio: Path | None, vf: str) -> None:
-    cmd = ["ffmpeg", "-y", "-loglevel", "error", "-f", "lavfi",
-           "-i", f"color=c={COR_FUNDO}:s={largura}x{altura}:d={dur:.3f}:r={FPS}"]
+def filtro_sobreposicoes(largura: int, altura: int, texto_path: Path | None, fonte: str | None,
+                         posicao: str, escurecer: bool, ass: Path | None) -> str:
+    partes = []
+    if escurecer:
+        partes.append("drawbox=x=0:y=0:w=iw:h=ih:color=black@0.45:t=fill")
+    if texto_path is not None:
+        fs = max(28, min(largura, altura) // 18)
+        y = {"centro": "(h-text_h)/2", "topo": f"{int(altura * 0.12)}",
+             "base": f"h-text_h-{max(80, altura // 8)}"}[posicao]
+        dt = [f"textfile='{ff_path(texto_path)}'", "reload=0", f"fontsize={fs}", "fontcolor=white",
+              "line_spacing=14", "x=(w-text_w)/2", f"y={y}", "box=1", "boxcolor=black@0.55", "boxborderw=24",
+              "shadowcolor=black@0.6", "shadowx=2", "shadowy=2"]
+        if fonte:
+            dt.insert(0, f"fontfile='{ff_path(Path(fonte))}'")
+        partes.append("drawtext=" + ":".join(dt))
+    if ass is not None:
+        sub = f"subtitles=filename='{ff_path(ass)}'"
+        if PASTA_FONTES.is_dir():
+            sub += f":fontsdir='{ff_path(PASTA_FONTES)}'"
+        partes.append(sub)
+    return ",".join(partes)
+
+
+def montar_vf(base: str, extra: str) -> str:
+    base += ",setsar=1,format=yuv420p"
+    return f"{base},{extra}" if extra else base
+
+
+def renderizar_fundo(destino: Path, largura: int, altura: int, dur: float, audio: Path | None,
+                     fundo: tuple[str, Path] | None, extra: str, variante: int) -> None:
+    """Slide ou quadro: fundo liso, imagem (Ken Burns) ou vídeo em loop + áudio."""
+    quadros = max(1, math.ceil(dur * FPS))
+    cmd = ["ffmpeg", "-y", "-loglevel", "error"]
+    if fundo is None:
+        cmd += ["-f", "lavfi", "-i", f"color=c={COR_FUNDO}:s={largura}x{altura}:r={FPS}"]
+        base = "null"
+    elif fundo[0] == "imagem":
+        cmd += ["-i", str(fundo[1])]
+        base = filtro_ken_burns(largura, altura, quadros, variante)
+    else:
+        cmd += ["-stream_loop", "-1", "-i", str(fundo[1])]
+        base = (f"scale={largura}:{altura}:force_original_aspect_ratio=increase,crop={largura}:{altura},fps={FPS}")
     if audio is not None:
         cmd += ["-i", str(audio)]
+        af = ["-af", f"apad,aresample={AUDIO_RATE}"]
     else:
         cmd += ["-f", "lavfi", "-i", f"anullsrc=channel_layout=stereo:sample_rate={AUDIO_RATE}"]
-    cmd += ["-map", "0:v:0", "-map", "1:a:0", "-vf", vf, *SAIDA_PADRAO, str(destino)]
+        af = []
+    cmd += ["-map", "0:v:0", "-map", "1:a:0", "-vf", montar_vf(base, extra), *af,
+            "-t", f"{dur:.3f}", "-r", str(FPS), *SAIDA_PADRAO, str(destino)]
     rodar(cmd, f"A renderização de {destino.name}")
 
 
-def renderizar_corte(origem: Path, destino: Path, inicio: str | None, fim: str | None, vf: str) -> None:
+def renderizar_corte(origem: Path, destino: Path, largura: int, altura: int, inicio: str | None,
+                     fim: str | None, extra: str) -> None:
+    # -ss antes de -i com recodificação = corte preciso no quadro (não só em keyframes).
     cmd = ["ffmpeg", "-y", "-loglevel", "error"]
     if inicio is not None:
         cmd += ["-ss", inicio]
@@ -585,9 +1054,21 @@ def renderizar_corte(origem: Path, destino: Path, inicio: str | None, fim: str |
         cmd += ["-map", "0:v:0", "-map", "0:a:0"]
     else:
         cmd += ["-f", "lavfi", "-i", f"anullsrc=channel_layout=stereo:sample_rate={AUDIO_RATE}",
-                "-map", "0:v:0", "-map", "1:a:0"]
-    cmd += ["-vf", vf, *SAIDA_PADRAO, str(destino)]
+                "-map", "0:v:0", "-map", "1:a:0", "-shortest"]
+    base = (f"scale={largura}:{altura}:force_original_aspect_ratio=decrease,"
+            f"pad={largura}:{altura}:(ow-iw)/2:(oh-ih)/2,fps={FPS}")
+    cmd += ["-vf", montar_vf(base, extra), *SAIDA_PADRAO, str(destino)]
     rodar(cmd, f"O corte {destino.name}")
+
+
+def extrair_quadro(origem: Path, instante: str | None, destino: Path, forcar: bool) -> None:
+    if destino.is_file() and not forcar:
+        return
+    cmd = ["ffmpeg", "-y", "-loglevel", "error"]
+    if instante:
+        cmd += ["-ss", instante]
+    cmd += ["-i", str(origem), "-frames:v", "1", "-q:v", "2", str(destino)]
+    rodar(cmd, f"A extração do quadro {instante or ''}")
 
 
 def concatenar(partes: list[Path], destino: Path, trabalho: Path) -> None:
@@ -602,23 +1083,50 @@ def concatenar(partes: list[Path], destino: Path, trabalho: Path) -> None:
 # Principal
 # --------------------------------------------------------------------------
 
+def carregar_env(caminhos: list[Path]) -> None:
+    for caminho in caminhos:
+        if caminho.is_file():
+            for linha in caminho.read_text(encoding="utf-8").splitlines():
+                linha = linha.strip()
+                if linha and not linha.startswith("#") and "=" in linha:
+                    k, v = linha.split("=", 1)
+                    k = k.strip().removeprefix("export ").strip()
+                    if k and k not in os.environ:
+                        os.environ[k] = v.strip().strip('"').strip("'")
+            return
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Transforma um roteiro Markdown em um vídeo MP4 (H.264 + AAC).")
     parser.add_argument("--roteiro", type=Path, default=DEFAULT_ROTEIRO, help="Caminho do arquivo Markdown.")
-    parser.add_argument("--idioma", default=IDIOMA_PADRAO,
-                        help="Idioma da narração: pt, en, es, fr, it, de, ja, zh, ko, ar, hi... "
-                             "ou uma tag BCP-47 (pt-PT, en-GB, es-ES). Use 'auto' para detectar. Padrão: pt.")
-    parser.add_argument("--voz", default=None, help="Voz do edge-tts (substitui a escolhida por --idioma).")
-    parser.add_argument("--listar-vozes", nargs="?", const="", metavar="FILTRO",
-                        help="Lista as vozes do edge-tts (ex.: --listar-vozes pt-BR) e sai.")
-    parser.add_argument("--fonte", type=Path, default=None,
-                        help="Arquivo de fonte .ttf/.otf/.ttc para os textos na tela.")
-    parser.add_argument("--resolucao", default=RESOLUCAO_PADRAO,
-                        help="LARGURAxALTURA. 1920x1080 (horizontal) ou 1080x1920 (vertical).")
-    parser.add_argument("--video-fonte", type=Path, default=None,
-                        help="Vídeo local para recortar as minutagens, em vez de baixar do YouTube.")
-    parser.add_argument("--somente-trechos", action="store_true",
-                        help="Baixa só as minutagens com yt-dlp --download-sections.")
+    g = parser.add_argument_group("idioma e voz")
+    g.add_argument("--idioma", default=IDIOMA_PADRAO,
+                   help="pt, en, es, fr, it, de, ja, zh, ko, ar, hi... ou BCP-47 (pt-PT, en-GB). 'auto' detecta.")
+    g.add_argument("--voz", default=None, help="Voz do edge-tts (substitui a escolhida por --idioma).")
+    g.add_argument("--listar-vozes", nargs="?", const="", metavar="FILTRO", help="Lista as vozes e sai.")
+    g = parser.add_argument_group("visual")
+    g.add_argument("--resolucao", default=RESOLUCAO_PADRAO, help="1920x1080 (horizontal) ou 1080x1920 (vertical).")
+    g.add_argument("--fonte", type=Path, default=None, help="Fonte .ttf/.otf/.ttc para títulos e tópicos.")
+    g.add_argument("--ilustrar", nargs="?", const="imagem", choices=["imagem", "video"], default=None,
+                   help="Fundo com imagens (padrão) ou vídeos do Pexels/Pixabay (chave no .env).")
+    g.add_argument("--provedor", choices=["auto", "pexels", "pixabay"], default="auto")
+    g = parser.add_argument_group("legendas animadas")
+    g.add_argument("--estilo-legenda", choices=sorted(ESTILOS_LEGENDA), default="tiktok")
+    g.add_argument("--fonte-legenda", default=None,
+                   help="poppins, montserrat, bebas, anton, um arquivo .ttf/.otf ou o nome de uma fonte instalada.")
+    g.add_argument("--cor-destaque", default=None, help="Cor da palavra falada, ex.: #FFE600")
+    g.add_argument("--sem-legenda", action="store_true", help="Não gera legendas animadas.")
+    g.add_argument("--legendar-trechos", action="store_true",
+                   help="Legenda também os cortes do YouTube com faster-whisper (local, opcional).")
+    g.add_argument("--modelo-whisper", default="small", help="tiny, base, small, medium... (padrão: small)")
+    g = parser.add_argument_group("vídeos-fonte")
+    g.add_argument("--video-fonte", type=Path, default=None,
+                   help="Vídeo local usado em todas as minutagens e quadros, em vez do YouTube.")
+    g.add_argument("--somente-trechos", action="store_true",
+                   help="Baixa só as minutagens (yt-dlp --download-sections --force-keyframes-at-cuts).")
+    g.add_argument("--duracao-quadro", type=float, default=4.0, help="Segundos de cada quadro sem narração.")
+    g.add_argument("--cookies-navegador", default=None,
+                   help="Repassa cookies do navegador ao yt-dlp (chrome, firefox, edge...) se o YouTube bloquear.")
     parser.add_argument("--forcar", action="store_true", help="Ignora o cache e refaz tudo.")
     args = parser.parse_args()
 
@@ -627,66 +1135,114 @@ def main() -> None:
         return
 
     exigir_ffmpeg()
-
+    if "__ROTEIRO__" in str(args.roteiro):
+        candidatos = sorted(PASTA_SCRIPT.parent.glob("*.md"))
+        if len(candidatos) != 1:
+            erro("Informe o roteiro: python gerar_video.py --roteiro caminho/do/roteiro.md")
+        args.roteiro = candidatos[0]
+        print(f"Roteiro: {args.roteiro}")
     roteiro = args.roteiro.expanduser()
     roteiro = (Path.cwd() / roteiro).resolve() if not roteiro.is_absolute() else roteiro.resolve()
     if not roteiro.is_file():
         erro(f"Arquivo de roteiro não encontrado: {roteiro}")
+    carregar_env([Path.cwd() / ".env", PASTA_SCRIPT / ".env", roteiro.parent / ".env"])
 
     largura, altura = analisar_resolucao(args.resolucao)
     vertical = altura > largura
-
     saida_dir = roteiro.parent / "video-output"
     trabalho = saida_dir / "trabalho"
+    cache_ilustra = saida_dir / "ilustracoes"
     trabalho.mkdir(parents=True, exist_ok=True)
 
-    url, segmentos = parsear_roteiro(roteiro.read_text(encoding="utf-8"))
+    segmentos = parsear_roteiro(roteiro.read_text(encoding="utf-8"), roteiro.parent)
     if not segmentos:
-        erro("O roteiro não gerou nenhum segmento. Use títulos, minutagens (00:01:20-00:01:45), "
-             "listas ou parágrafos. Veja o exemplo no README.")
-
-    texto_total = "\n".join([s.titulo + "\n" + "\n".join(s.textos) + "\n" + s.narracao for s in segmentos])
+        erro("O roteiro não gerou nenhum segmento. Use títulos, minutagens (00:01:20-00:01:45), quadros "
+             "(quadro 00:01:23.5), listas ou parágrafos. Veja o exemplo no README.")
+    texto_total = "\n".join(s.titulo + "\n" + "\n".join(s.textos) + "\n" + s.narracao for s in segmentos)
 
     idioma = args.idioma.strip()
     if idioma.lower() == "auto":
         idioma = detectar_idioma(" ".join(s.narracao for s in segmentos) or texto_total)
         print(f"Idioma detectado: {idioma}")
-    precisa_narracao = any(s.tipo == "slide" and s.narracao for s in segmentos)
+    precisa_narracao = any(s.narracao for s in segmentos if s.tipo != "corte")
     voz = args.voz or (resolver_voz(idioma) if precisa_narracao else VOZES_PADRAO.get(idioma.lower(), ""))
     if precisa_narracao:
         print(f"Voz da narração: {voz}")
 
+    # Fontes: títulos (drawtext) e legendas (libass).
     escrita = detectar_escrita(texto_total)
     if args.fonte:
         fonte_path = args.fonte.expanduser().resolve()
         if not fonte_path.is_file():
             erro(f"Fonte não encontrada: {fonte_path}")
-        fonte: str | None = str(fonte_path)
+        fonte_titulo: str | None = str(fonte_path)
+    elif escrita == "latin":
+        pro = garantir_fonte_pro("poppins")
+        fonte_titulo = str(pro) if pro else encontrar_fonte(escrita, idioma)
     else:
-        fonte = encontrar_fonte(escrita, idioma)
-        if fonte is None:
-            print(f"Aviso: nenhuma fonte para a escrita '{escrita}' encontrada. Use --fonte caminho/da/fonte.ttf")
+        fonte_titulo = encontrar_fonte(escrita, idioma)
+    if fonte_titulo is None:
+        aviso(f"nenhuma fonte para a escrita '{escrita}' encontrada. Use --fonte caminho/da/fonte.ttf")
     if escrita in {"arabe", "hebraico", "devanagari", "bengali", "tamil", "tailandes"}:
-        print("Aviso: essa escrita precisa de um FFmpeg compilado com libharfbuzz/libfribidi para ser exibida "
-              "corretamente. Se as letras saírem separadas ou invertidas, atualize o FFmpeg.")
+        aviso("essa escrita precisa de FFmpeg com libharfbuzz/libfribidi para ser exibida corretamente.")
+
+    estilo = dict(ESTILOS_LEGENDA[args.estilo_legenda])
+    cor = args.cor_destaque or estilo["destaque"]
+    cor_ass(cor)  # valida cedo
+    familia_legenda = "Arial"
+    if not args.sem_legenda:
+        escolha = args.fonte_legenda or estilo["fonte"]
+        caminho_escolha = Path(escolha).expanduser()
+        if caminho_escolha.suffix.lower() in (".ttf", ".otf", ".ttc") and caminho_escolha.is_file():
+            PASTA_FONTES.mkdir(parents=True, exist_ok=True)
+            copia = PASTA_FONTES / caminho_escolha.name
+            if not copia.exists():
+                shutil.copy2(caminho_escolha, copia)
+            familia_legenda = familia_da_fonte(copia) or caminho_escolha.stem
+        elif escolha.lower() in FONTES_PRO:
+            arquivo = garantir_fonte_pro(escolha.lower())
+            familia_legenda = (familia_da_fonte(arquivo) if arquivo else None) or FONTES_PRO[escolha.lower()][1]
+        else:
+            familia_legenda = escolha  # fonte instalada no sistema
+        if escrita != "latin":
+            estilo["maiusculas"] = False  # o libass usa fallback do sistema para glifos ausentes
 
     colunas = 22 if vertical else 42
     if escrita in {"cjk", "hangul"}:
-        colunas = 24 if vertical else 40  # largura visual (cada ideograma conta 2)
+        colunas = 24 if vertical else 40
 
-    precisa_video = any(s.tipo == "corte" for s in segmentos)
-    fonte_mp4 = saida_dir / "fonte.mp4"
+    provedor = escolher_provedor(args.provedor) if args.ilustrar else None
+    if args.ilustrar and provedor is None:
+        aviso("--ilustrar sem PEXELS_API_KEY/PIXABAY_API_KEY no .env; usando fundos lisos.")
+    if provedor:
+        cache_ilustra.mkdir(parents=True, exist_ok=True)
+
+    # Vídeos-fonte (download único por link, com cache).
     video_local: Path | None = None
     if args.video_fonte:
         video_local = args.video_fonte.expanduser().resolve()
         if not video_local.is_file():
             erro(f"Vídeo local não encontrado: {video_local}")
-    elif precisa_video:
-        if not url:
-            erro("Há minutagens no roteiro, mas nenhum link do YouTube. Inclua o link ou use --video-fonte.")
-        if not args.somente_trechos:
-            baixar_fonte(url, fonte_mp4, args.forcar)
+    baixados: dict[str, Path] = {}
 
+    def origem_de(seg: Segmento) -> Path:
+        if video_local is not None:
+            return video_local
+        if not seg.fonte:
+            erro("Há minutagens ou quadros sem link do YouTube antes deles. Inclua o link, uma linha "
+                 "'fonte: arquivo.mp4' ou use --video-fonte.")
+        if eh_local(seg.fonte):
+            caminho = Path(seg.fonte)
+            if not caminho.is_file():
+                erro(f"Vídeo local não encontrado: {caminho}")
+            return caminho
+        if seg.fonte not in baixados:
+            destino = saida_dir / f"fonte_{id_fonte(seg.fonte)}.mp4"
+            baixar_fonte(seg.fonte, destino, args.forcar, args.cookies_navegador)
+            baixados[seg.fonte] = destino
+        return baixados[seg.fonte]
+
+    creditos: list[str] = []
     finais: list[Path] = []
     for i, seg in enumerate(segmentos, start=1):
         destino = trabalho / f"seg_{i:03d}.mp4"
@@ -695,35 +1251,85 @@ def main() -> None:
         if texto:
             textfile = trabalho / f"texto_{i:03d}.txt"
             textfile.write_text(texto, encoding="utf-8")
-        vf = filtro_video(largura, altura, textfile, fonte, centralizar=(seg.tipo == "slide"))
+        legendas = not args.sem_legenda
 
-        if seg.tipo == "slide":
-            audio: Path | None = None
+        if seg.tipo in ("slide", "quadro"):
+            audio, palavras = None, []
             if seg.narracao:
-                digest = hashlib.sha256(f"{voz}\n{seg.narracao}".encode("utf-8")).hexdigest()[:12]
-                audio = trabalho / f"narracao_{digest}.mp3"
-                if args.forcar or not audio.is_file() or audio.stat().st_size == 0:
-                    print(f"Gerando narração do segmento {i}...")
-                    sintetizar(seg.narracao, audio, voz)
-            dur = max(DURACAO_MIN_SLIDE, duracao(audio) + MARGEM_AUDIO) if audio else DURACAO_MIN_SLIDE + 0.6 * max(len(seg.textos), 1)
-            print(f"Renderizando slide {i}/{len(segmentos)}...")
-            renderizar_slide(destino, largura, altura, dur, audio, vf)
+                print(f"Narração do segmento {i}...")
+                audio, palavras = narrar_com_cache(seg.narracao, trabalho, voz, args.forcar)
+            if audio:
+                dur = max(DURACAO_MIN_SLIDE, duracao(audio) + MARGEM_AUDIO)
+            elif seg.tipo == "quadro":
+                dur = seg.duracao_quadro or args.duracao_quadro
+            else:
+                dur = DURACAO_MIN_SLIDE + 0.6 * max(len(seg.textos), 1)
+
+            fundo: tuple[str, Path] | None = None
+            if seg.tipo == "quadro":
+                fonte_seg = seg.fonte or ""
+                quadro_png = trabalho / f"quadro_{id_fonte(fonte_seg or 'local')}_{(seg.tempo or '0').replace(':', '-')}.png"
+                if video_local is None and fonte_seg and not eh_local(fonte_seg) and args.somente_trechos:
+                    t0 = para_segundos(seg.tempo or "0")
+                    trecho = trabalho / f"quadro_{id_fonte(fonte_seg)}_{t0:.3f}.mp4"
+                    baixar_trecho(fonte_seg, f"{t0:.3f}", f"{t0 + 1.5:.3f}", trecho, args.forcar, args.cookies_navegador)
+                    extrair_quadro(trecho, None, quadro_png, args.forcar)
+                else:
+                    extrair_quadro(origem_de(seg), seg.tempo, quadro_png, args.forcar)
+                fundo = ("imagem", quadro_png)
+            elif seg.imagem_local is not None:
+                if seg.imagem_local.is_file():
+                    fundo = ("imagem", seg.imagem_local)
+                else:
+                    aviso(f"imagem não encontrada: {seg.imagem_local}")
+            elif provedor:
+                termo = seg.busca or seg.titulo or " ".join(seg.textos[:1])
+                if termo:
+                    achado = buscar_ilustracao(termo, seg.busca_tipo if seg.busca else args.ilustrar, vertical,
+                                               idioma, provedor, cache_ilustra, largura)
+                    if achado:
+                        arquivo, credito = achado
+                        fundo = ("video" if arquivo.suffix == ".mp4" else "imagem", arquivo)
+                        creditos.append(f"Segmento {i} ({termo}): {credito}")
+
+            ass = None
+            if legendas and palavras:
+                ass = gerar_ass(palavras, largura, altura, estilo, familia_legenda, cor,
+                                trabalho / f"legenda_{i:03d}.ass", dur)
+            posicao = "topo" if ass else "centro"
+            extra = filtro_sobreposicoes(largura, altura, textfile, fonte_titulo, posicao, fundo is not None, ass)
+            print(f"Renderizando {'quadro' if seg.tipo == 'quadro' else 'slide'} {i}/{len(segmentos)}...")
+            renderizar_fundo(destino, largura, altura, dur, audio, fundo, extra, i)
         else:
-            if video_local is not None:
-                origem, inicio, fim = video_local, seg.inicio, seg.fim
-            elif args.somente_trechos:
-                origem = trabalho / f"trecho_{i:03d}.mp4"
-                baixar_trecho(url or "", seg.inicio or "", seg.fim or "", origem, args.forcar)
+            if video_local is None and seg.fonte and not eh_local(seg.fonte) and args.somente_trechos:
+                origem = trabalho / f"trecho_{id_fonte(seg.fonte)}_{seg.inicio}_{seg.fim}.mp4".replace(":", "-")
+                baixar_trecho(seg.fonte, seg.inicio or "", seg.fim or "", origem, args.forcar, args.cookies_navegador)
                 inicio = fim = None
             else:
-                origem, inicio, fim = fonte_mp4, seg.inicio, seg.fim
+                origem, inicio, fim = origem_de(seg), seg.inicio, seg.fim
+            ass = None
+            if legendas and args.legendar_trechos:
+                palavras = transcrever(origem, inicio, fim, trabalho, idioma, args.modelo_whisper)
+                dur_corte = (para_segundos(fim) - para_segundos(inicio)) if inicio and fim else duracao(origem)
+                ass = gerar_ass(palavras, largura, altura, estilo, familia_legenda, cor,
+                                trabalho / f"legenda_{i:03d}.ass", dur_corte) if palavras else None
+            extra = filtro_sobreposicoes(largura, altura, textfile, fonte_titulo, "topo" if ass else "base",
+                                         False, ass)
             print(f"Recortando trecho {i}/{len(segmentos)} ({seg.inicio}-{seg.fim})...")
-            renderizar_corte(origem, destino, inicio, fim, vf)
+            renderizar_corte(origem, destino, largura, altura, inicio, fim, extra)
         finais.append(destino)
 
     final = saida_dir / "video_final.mp4"
     print("Unindo os segmentos em video_final.mp4...")
     concatenar(finais, final, trabalho)
+    arquivo_creditos = saida_dir / "creditos.txt"
+    linhas_credito = ["Créditos das ilustrações (Pexels/Pixabay):", *creditos] if creditos else []
+    if PASTA_FONTES.is_dir() and any(PASTA_FONTES.glob("OFL-*.txt")):
+        linhas_credito += ["", "Fontes: Google Fonts (Poppins, Montserrat, Bebas Neue, Anton), licença SIL OFL 1.1. "
+                           f"Licenças em {PASTA_FONTES}."]
+    if linhas_credito:
+        arquivo_creditos.write_text("\n".join(linhas_credito) + "\n", encoding="utf-8")
+        print(f"Créditos: {arquivo_creditos}")
     print(f"Pronto: {final}")
     print("Para publicar (opcional), veja publicar.py no README do projeto.")
 
