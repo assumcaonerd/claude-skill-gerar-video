@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import difflib
 import hashlib
 import json
 import math
@@ -697,12 +698,32 @@ def narrar_com_cache(texto: str, trabalho: Path, voz: str, forcar: bool) -> tupl
 _MODELO_WHISPER = None
 
 
+def transcrever_wav(wav: Path, idioma: str | None, modelo: str) -> tuple[list[tuple[float, float, str]], str]:
+    """faster-whisper sobre um WAV 16 kHz mono. Devolve (palavras com pontuação, idioma detectado)."""
+    global _MODELO_WHISPER
+    from faster_whisper import WhisperModel
+    if _MODELO_WHISPER is None:
+        print(f"Carregando o modelo faster-whisper '{modelo}' (a primeira vez baixa o modelo)...")
+        _MODELO_WHISPER = WhisperModel(modelo, device="cpu", compute_type="int8")
+    lingua = None if not idioma or idioma.lower() == "auto" else idioma.split("-")[0].lower()
+    # O áudio já sai do FFmpeg em 16 kHz mono; entregamos as amostras prontas
+    # (evita depender do PyAV, que muda de API com frequência).
+    import wave
+
+    import numpy as np
+    with wave.open(str(wav), "rb") as w:
+        amostras = np.frombuffer(w.readframes(w.getnframes()), dtype=np.int16).astype(np.float32) / 32768.0
+    segmentos, info = _MODELO_WHISPER.transcribe(amostras, word_timestamps=True, language=lingua, vad_filter=True)
+    palavras = [(float(w.start), float(w.end), w.word.strip()) for s in segmentos for w in (s.words or [])
+                if w.word.strip()]
+    return palavras, (info.language or lingua or "pt")
+
+
 def transcrever(origem: Path, inicio: str | None, fim: str | None, trabalho: Path, idioma: str,
                 modelo: str) -> list[tuple[float, float, str]]:
-    """Transcrição local opcional com faster-whisper (tempo de cada palavra)."""
-    global _MODELO_WHISPER
+    """Transcrição local opcional dos cortes (--legendar-trechos)."""
     try:
-        from faster_whisper import WhisperModel
+        import faster_whisper  # noqa: F401
     except ImportError:
         aviso("--legendar-trechos precisa do faster-whisper: pip install faster-whisper")
         return []
@@ -714,21 +735,8 @@ def transcrever(origem: Path, inicio: str | None, fim: str | None, trabalho: Pat
         cmd += ["-to", fim]
     cmd += ["-i", str(origem), "-vn", "-ac", "1", "-ar", "16000", str(wav)]
     rodar(cmd, "A extração de áudio para transcrição")
-    if _MODELO_WHISPER is None:
-        print(f"Carregando o modelo faster-whisper '{modelo}' (a primeira vez baixa o modelo)...")
-        _MODELO_WHISPER = WhisperModel(modelo, device="cpu", compute_type="int8")
-    lingua = None if idioma.lower() == "auto" else idioma.split("-")[0].lower()
     try:
-        # O áudio já sai do FFmpeg em 16 kHz mono; entregamos as amostras prontas
-        # (evita depender do PyAV, que muda de API com frequência).
-        import wave
-
-        import numpy as np
-        with wave.open(str(wav), "rb") as w:
-            amostras = np.frombuffer(w.readframes(w.getnframes()), dtype=np.int16).astype(np.float32) / 32768.0
-        segmentos, _info = _MODELO_WHISPER.transcribe(amostras, word_timestamps=True, language=lingua,
-                                                      vad_filter=True)
-        return [(w.start, w.end, w.word.strip()) for s in segmentos for w in (s.words or []) if w.word.strip()]
+        return transcrever_wav(wav, idioma, modelo)[0]
     except Exception as exc:  # noqa: BLE001
         aviso(f"a transcrição com faster-whisper falhou ({exc}); o trecho fica sem legenda.")
         return []
@@ -812,7 +820,8 @@ def gerar_ass(palavras: list, largura: int, altura: int, estilo: dict, familia: 
     for p in palavras:
         atual_larg = sum(larg(x[2]) for x in blocos[-1])
         cheio = (atual_larg + larg(p[2]) > 2 * limite_linha) if cjk else len(blocos[-1]) >= por_bloco
-        if blocos[-1] and (cheio or p[0] - blocos[-1][-1][1] > 0.6):
+        fim_frase = blocos[-1] and blocos[-1][-1][2].rstrip("\"')»”’").endswith(PONTUACAO_FINAL)
+        if blocos[-1] and (cheio or fim_frase or p[0] - blocos[-1][-1][1] > 0.6):
             blocos.append([])
         blocos[-1].append(p)
     eventos = []
@@ -1017,7 +1026,8 @@ def montar_vf(base: str, extra: str) -> str:
 
 
 def renderizar_fundo(destino: Path, largura: int, altura: int, dur: float, audio: Path | None,
-                     fundo: tuple[str, Path] | None, extra: str, variante: int) -> None:
+                     fundo: tuple[str, Path] | None, extra: str, variante: int,
+                     audio_ss: float | None = None) -> None:
     """Slide ou quadro: fundo liso, imagem (Ken Burns) ou vídeo em loop + áudio."""
     quadros = max(1, math.ceil(dur * FPS))
     cmd = ["ffmpeg", "-y", "-loglevel", "error"]
@@ -1031,6 +1041,8 @@ def renderizar_fundo(destino: Path, largura: int, altura: int, dur: float, audio
         cmd += ["-stream_loop", "-1", "-i", str(fundo[1])]
         base = (f"scale={largura}:{altura}:force_original_aspect_ratio=increase,crop={largura}:{altura},fps={FPS}")
     if audio is not None:
+        if audio_ss is not None:  # trecho da voz gravada
+            cmd += ["-ss", f"{audio_ss:.3f}", "-t", f"{dur:.3f}"]
         cmd += ["-i", str(audio)]
         af = ["-af", f"apad,aresample={AUDIO_RATE}"]
     else:
@@ -1079,6 +1091,398 @@ def concatenar(partes: list[Path], destino: Path, trabalho: Path) -> None:
            "-c", "copy", "-movflags", "+faststart", str(destino)], "A concatenação final")
 
 
+def renderizar_corte_voz(origem: Path, destino: Path, largura: int, altura: int, inicio: str | None,
+                         dur: float, voz: Path, voz_ss: float, extra: str) -> None:
+    """Corte com a voz gravada por cima e o áudio original abaixado (ducking) enquanto a voz fala."""
+    cmd = ["ffmpeg", "-y", "-loglevel", "error"]
+    if inicio is not None:
+        cmd += ["-ss", inicio]
+    cmd += ["-t", f"{dur:.3f}", "-i", str(origem), "-ss", f"{voz_ss:.3f}", "-t", f"{dur:.3f}", "-i", str(voz)]
+    base = (f"scale={largura}:{altura}:force_original_aspect_ratio=decrease,"
+            f"pad={largura}:{altura}:(ow-iw)/2:(oh-ih)/2,fps={FPS},tpad=stop_mode=clone:stop_duration=1")
+    vf = montar_vf(base, extra)
+    if tem_audio(origem):
+        fc = (f"[0:v]{vf}[v];[0:a]aresample={AUDIO_RATE},volume=0.8[o];"
+              f"[1:a]aresample={AUDIO_RATE},asplit=2[v1][v2];"
+              "[o][v1]sidechaincompress=threshold=0.02:ratio=12:attack=10:release=350[d];"
+              "[d][v2]amix=inputs=2:duration=longest:normalize=0[a]")
+    else:
+        fc = f"[0:v]{vf}[v];[1:a]aresample={AUDIO_RATE}[a]"
+    cmd += ["-filter_complex", fc, "-map", "[v]", "-map", "[a]", "-t", f"{dur:.3f}", *SAIDA_PADRAO, str(destino)]
+    rodar(cmd, f"O corte com voz {destino.name}")
+
+
+# --------------------------------------------------------------------------
+# Voz gravada pelo usuário (--audio): limpeza, transcrição, cenas e alinhamento
+# --------------------------------------------------------------------------
+
+PONTUACAO_FINAL = (".", "?", "!", "…", "。", "！", "？")
+CHAVE_ENGANO = "O modo --audio precisa do faster-whisper (transcrição local). Instale com:\n  pip install faster-whisper"
+
+STOPWORDS = {
+    "pt": "a o as os um uma uns umas de do da dos das em no na nos nas por para com sem sob sobre entre ate "
+          "e ou mas que se como quando onde porque pois ja nao sim mais menos muito muita muitos muitas "
+          "ele ela eles elas eu tu voce voces nos nosso nossa seu sua seus suas meu minha meus minhas "
+          "isso isto esse essa esses essas aquele aquela este esta estes estas ao aos aquilo "
+          "ser sao era foi fui sou esta estao estava tem tinha ter tenho temos ha vai vou vamos fazer faz "
+          "pode podem tambem so ainda entao assim aqui ali la ai depois antes cada outro outra todo toda todos todas".split(),
+    "en": "a an the and or but if of to in on at by for with from as is are was were be been being am it its "
+          "this that these those i you he she we they me him her us them my your his our their not no yes so "
+          "do does did done have has had will would can could should may might just very more most some any "
+          "than then there here when where what which who how why about into over after before up down out".split(),
+    "es": "el la los las un una unos unas de del al en por para con sin sobre entre y o pero que se como cuando "
+          "donde porque ya no si mas menos muy mucho mucha muchos muchas el ella ellos ellas yo tu usted nosotros "
+          "su sus mi mis este esta estos estas ese esa eso esto aquel ser es son era fue soy esta estan estaba "
+          "tiene tenia tener tengo hay va voy vamos hacer puede tambien solo aun entonces asi aqui alli despues antes "
+          "cada otro otra todo toda todos todas lo le les me te nos".split(),
+    "fr": "le la les un une des de du au aux en dans par pour avec sans sur sous entre et ou mais que qui se "
+          "comme quand ou parce deja ne pas non oui plus moins tres il elle ils elles je tu vous nous son sa ses "
+          "mon ma mes ce cet cette ces etre est sont etait suis avoir a ont avait fait faire peut aussi seulement "
+          "encore alors ici apres avant chaque autre tout toute tous toutes y lui leur leurs".split(),
+    "de": "der die das den dem des ein eine einen einem einer und oder aber dass wenn als wie wo weil schon nicht "
+          "kein ja nein mehr sehr er sie es wir ihr ich du mein dein sein unser zu von mit bei nach aus auf in an "
+          "fur uber unter vor ist sind war waren bin hat haben hatte wird werden kann auch nur noch dann hier "
+          "jeder andere alle dieser diese dieses".split(),
+    "it": "il lo la i gli le un una uno di del della dei delle a al alla ai alle da dal in nel nella con su per "
+          "tra fra e o ma che se come quando dove perche gia non si no piu meno molto lui lei loro io tu noi voi "
+          "suo sua suoi sue mio mia questo questa questi queste quello essere e sono era fu sei ha hanno aveva "
+          "fare puo anche solo ancora allora qui dopo prima ogni altro altra tutto tutta tutti tutte".split(),
+}
+
+
+def _sem_acento(t: str) -> str:
+    t = unicodedata.normalize("NFKD", t.casefold())
+    return "".join(c for c in t if not unicodedata.combining(c))
+
+
+def exigir_whisper() -> None:
+    try:
+        import faster_whisper  # noqa: F401
+    except ImportError:
+        erro(CHAVE_ENGANO)
+
+
+def preparar_audio(origem: Path, trabalho: Path, limpar: bool, cortar: bool, forcar: bool) -> Path:
+    """Converte qualquer áudio (ou o áudio de um vídeo) em WAV 48 kHz estéreo, com limpeza opcional."""
+    if not tem_audio(origem):
+        erro(f"O arquivo não tem faixa de áudio: {origem}")
+    st = origem.stat()
+    chave = hashlib.sha1(f"{origem}|{st.st_size}|{st.st_mtime_ns}|{limpar}|{cortar}".encode()).hexdigest()[:10]
+    destino = trabalho / f"audio_{chave}.wav"
+    if destino.is_file() and destino.stat().st_size > 0 and not forcar:
+        return destino
+    filtros: list[str] = []
+    if limpar:
+        filtros += ["highpass=f=80", "afftdn=nf=-25"]
+    if cortar:
+        filtros.append("silenceremove=start_periods=1:start_threshold=-45dB:stop_periods=-1:"
+                       "stop_duration=0.8:stop_threshold=-45dB:stop_silence=0.35")
+    if limpar:
+        filtros.append("loudnorm=I=-14:TP=-1.5:LRA=11")
+    cmd = ["ffmpeg", "-y", "-loglevel", "error", "-i", str(origem), "-vn"]
+    if filtros:
+        cmd += ["-af", ",".join(filtros)]
+    cmd += ["-ar", str(AUDIO_RATE), "-ac", "2", "-c:a", "pcm_s16le", str(destino)]
+    print("Preparando o áudio" + (" (limpeza)" if limpar else "") + (" (cortando silêncios)" if cortar else "") + "...")
+    rodar(cmd, "A preparação do áudio")
+    return destino
+
+
+def transcrever_audio(master: Path, trabalho: Path, idioma: str | None, modelo: str,
+                      forcar: bool) -> tuple[list[tuple[float, float, str]], str]:
+    """Transcrição com tempo de cada palavra (pontuação mantida). Devolve (palavras, idioma)."""
+    chave = f"{master.stem}_{modelo}_{(idioma or 'auto').split('-')[0].lower()}"
+    cache = trabalho / f"transcricao_{chave}.json"
+    if cache.is_file() and not forcar:
+        dados = json.loads(cache.read_text(encoding="utf-8"))
+        return [tuple(p) for p in dados["palavras"]], dados["idioma"]
+    exigir_whisper()
+    wav16 = trabalho / f"{master.stem}_16k.wav"
+    rodar(["ffmpeg", "-y", "-loglevel", "error", "-i", str(master), "-ac", "1", "-ar", "16000", str(wav16)],
+          "A conversão do áudio para a transcrição")
+    print(f"Transcrevendo com faster-whisper '{modelo}' (a primeira vez baixa o modelo; pode demorar)...")
+    try:
+        palavras, lingua = transcrever_wav(wav16, idioma, modelo)
+    except Exception as exc:  # noqa: BLE001
+        erro(f"A transcrição falhou: {exc}\nSe o modelo não baixou, confira a internet ou tente --modelo-whisper base.")
+    if not palavras:
+        erro("Não encontrei fala no áudio. Confira o arquivo (volume, idioma) ou tente --modelo-whisper medium.")
+    cache.write_text(json.dumps({"palavras": palavras, "idioma": lingua}, ensure_ascii=False), encoding="utf-8")
+    return palavras, lingua
+
+
+def _agrupar_pontuacao(palavras: list[tuple[float, float, str]]) -> list[tuple[float, float, str]]:
+    """Cola símbolos soltos (— , ?) na palavra anterior."""
+    saida: list[tuple[float, float, str]] = []
+    for ini, fim, txt in palavras:
+        if saida and not any(c.isalnum() for c in txt):
+            a, _b, t = saida[-1]
+            saida[-1] = (a, max(fim, _b), t + txt)
+        else:
+            saida.append((ini, fim, txt))
+    return saida
+
+
+def dividir_frases(palavras: list) -> list[list]:
+    frases: list[list] = [[]]
+    for p in palavras:
+        atual = frases[-1]
+        if atual:
+            pausa = p[0] - atual[-1][1]
+            longa = p[0] - atual[0][0] > 12.0 and (atual[-1][2].endswith((",", ";", ":")) or pausa > 0.3)
+            if pausa > 0.8 or longa:
+                frases.append([])
+        frases[-1].append(p)
+        if p[2].rstrip("\"')»”’").endswith(PONTUACAO_FINAL):
+            frases.append([])
+    return [f for f in frases if f]
+
+
+def palavras_chave(texto: str, idioma: str, n: int = 3) -> list[str]:
+    escrita = detectar_escrita(texto)
+    if escrita in {"cjk", "hangul"}:
+        return [texto.strip().replace(" ", "")[:10]]
+    base = idioma.split("-")[0].lower()
+    parar = set(STOPWORDS.get(base, [])) if escrita == "latin" else set()
+    contagem: dict[str, dict] = {}
+    inicio_frase = True
+    for bruto in re.findall(r"\S+", texto):
+        palavra = re.sub(r"^\W+|\W+$", "", bruto)
+        if re.fullmatch(r"[^\W\d_]{3,}", palavra):
+            chave = _sem_acento(palavra)
+            if chave not in parar and (escrita != "latin" or len(chave) >= 4):
+                d = contagem.setdefault(chave, {"forma": palavra, "n": 0, "nome": False, "pos": len(contagem)})
+                d["n"] += 1
+                if palavra[:1].isupper() and not inicio_frase:
+                    d["nome"] = True
+                    d["forma"] = palavra
+        inicio_frase = bruto.endswith(PONTUACAO_FINAL)
+    def pontos(d: dict) -> float:
+        forma = _sem_acento(d["forma"])
+        verbo = base in {"pt", "es", "it", "fr"} and len(forma) > 4 and forma.endswith(
+            ("ando", "endo", "indo", "amos", "emos", "imos", "am", "em", "ar", "er", "ir", "ou", "ava", "ia"))
+        return d["n"] * 2 + min(len(forma), 12) / 4 + (1.5 if d["nome"] else 0) - (1.5 if verbo else 0)
+
+    return [d["forma"] for d in sorted(contagem.values(), key=lambda d: (-pontos(d), d["pos"]))[:n]]
+
+
+def montar_cenas_audio(palavras: list, total: float, idioma: str, ilustrar: str | None,
+                       com_titulos: bool) -> tuple[list[Segmento], list[float]]:
+    """Modo só-áudio: divide em frases/pausas, agrupa em cenas de ~6 s e escolhe título e busca."""
+    cenas: list[list] = [[]]
+    for f in dividir_frases(palavras):
+        atual = cenas[-1]
+        dur_atual = (atual[-1][1] - atual[0][0]) if atual else 0.0
+        dur_f = f[-1][1] - f[0][0]
+        if atual and (dur_atual >= 6.0 or dur_atual + dur_f > 11.0):
+            cenas.append([])
+        cenas[-1].extend(f)
+    cenas = [c for c in cenas if c]
+    limites = [0.0]
+    for a, b in zip(cenas, cenas[1:]):
+        limites.append((a[-1][1] + b[0][0]) / 2)
+    limites.append(total)
+    segmentos: list[Segmento] = []
+    for c in cenas:
+        texto = " ".join(p[2] for p in c)
+        chaves = palavras_chave(texto, idioma)
+        titulo = " · ".join(k[:1].upper() + k[1:] for k in chaves[:2]) if com_titulos else ""
+        segmentos.append(Segmento("slide", titulo, narracao=texto, busca=" ".join(chaves[:2]) or None,
+                                  busca_tipo=ilustrar or "imagem"))
+    return segmentos, limites
+
+
+def _quebrar_tokens(texto: str) -> list[str]:
+    saida: list[str] = []
+    for tok in texto.split():
+        if any(largura_visual(c) == 2 for c in tok):
+            saida.extend(list(tok))
+        else:
+            saida.append(tok)
+    return saida
+
+
+def _chave_tok(t: str) -> str:
+    return re.sub(r"\W", "", _sem_acento(t))[:6]
+
+
+def alinhar(textos: list[str], palavras: list) -> tuple[list, float]:
+    """Alinha o texto de cada trecho do roteiro às palavras transcritas.
+
+    Devolve ([(início, fim, razão_casada) ou None], confiança). Usa difflib sobre tokens
+    normalizados e interpola entre as âncoras; se quase nada casar, divide proporcionalmente.
+    """
+    audio: list[tuple[str, float, float]] = []
+    for ini, fim, t in palavras:
+        subs = _quebrar_tokens(t) or [t]
+        d = (fim - ini) / len(subs)
+        for k, s in enumerate(subs):
+            c = _chave_tok(s)
+            if c:
+                audio.append((c, ini + k * d, ini + (k + 1) * d))
+    roteiro: list[str] = []
+    dono: list[int] = []
+    for si, tx in enumerate(textos):
+        for s in _quebrar_tokens(tx):
+            c = _chave_tok(s)
+            if c:
+                roteiro.append(c)
+                dono.append(si)
+    if not roteiro or not audio:
+        return [None] * len(textos), 0.0
+    sm = difflib.SequenceMatcher(None, roteiro, [a[0] for a in audio], autojunk=False)
+    ancoras: dict[int, int] = {}
+    for b in sm.get_matching_blocks():
+        if b.size >= 2 or (b.size == 1 and len(roteiro[b.a]) >= 5):
+            for k in range(b.size):
+                ancoras[b.a + k] = b.b + k
+    confianca = len(ancoras) / len(roteiro)
+    nr, na = len(roteiro), len(audio)
+    if confianca < 0.3:
+        mapa = [min(na - 1, int(i * na / nr)) for i in range(nr)]
+    else:
+        pts = [(-1, -1)] + sorted(ancoras.items()) + [(nr, na)]
+        mapa, j = [], 0
+        for i in range(nr):
+            while pts[j + 1][0] <= i and j + 1 < len(pts) - 1:
+                j += 1
+            (pr, pa), (nx, nxa) = pts[j], pts[j + 1]
+            if i in ancoras:
+                mapa.append(ancoras[i])
+            else:
+                mapa.append(int(round(pa + (i - pr) * (nxa - pa) / max(nx - pr, 1))))
+        mapa = [min(max(m, 0), na - 1) for m in mapa]
+    resultado: list = [None] * len(textos)
+    for si in range(len(textos)):
+        idx = [i for i, d in enumerate(dono) if d == si]
+        if not idx:
+            continue
+        ini = audio[mapa[idx[0]]][1]
+        fim = audio[mapa[idx[-1]]][2]
+        casados = sum(1 for i in idx if i in ancoras) / len(idx)
+        resultado[si] = (ini, max(fim, ini + 0.2), casados)
+    return resultado, confianca
+
+
+@dataclass
+class Item:
+    seg: Segmento
+    a: float | None = None  # trecho do áudio (início e fim, em segundos); None = inserção
+    b: float | None = None
+    janela: bool = False  # corte com a voz por cima (--audio-continuo)
+
+
+def melhor_corte(palavras: list, fim_ant: float, ini_prox: float) -> float:
+    """Ponto de divisão entre dois trechos: o meio da maior pausa entre o fim de um e o início do outro.
+    Fala improvisada (que não está no roteiro) fica inteira com a cena seguinte, em vez de ser cortada ao meio."""
+    if ini_prox <= fim_ant:
+        return (fim_ant + ini_prox) / 2
+    melhor, anterior = (fim_ant, ini_prox), fim_ant
+    maior = -1.0
+    for p in sorted(x for x in palavras if x[0] >= fim_ant - 0.05 and x[1] <= ini_prox + 0.05):
+        if p[0] - anterior > maior:
+            maior, melhor = p[0] - anterior, (anterior, p[0])
+        anterior = max(anterior, p[1])
+    if ini_prox - anterior > maior:
+        melhor = (anterior, ini_prox)
+    return (melhor[0] + melhor[1]) / 2
+
+
+def planejar_audio(segmentos: list[Segmento], palavras: list, total: float, continuo: bool) -> list[Item]:
+    """Mapeia cada trecho do roteiro a um intervalo do áudio gravado e define as inserções."""
+    def texto_alinhavel(s: Segmento) -> str:
+        if s.tipo == "corte":
+            return ""
+        if s.narracao:
+            return s.narracao
+        if s.tipo == "slide":
+            return " ".join([s.titulo, *s.textos]).strip()
+        return ""
+
+    candidatos = [i for i, s in enumerate(segmentos) if texto_alinhavel(s)]
+    if not candidatos:
+        erro("O roteiro não tem texto (parágrafos ou títulos) para alinhar com o áudio. "
+             "Use o modo só-áudio (sem --roteiro) ou escreva o texto falado no .md.")
+    spans, conf = alinhar([texto_alinhavel(segmentos[i]) for i in candidatos], palavras)
+    # Slides sem parágrafo cujo texto não foi falado viram inserções com duração fixa.
+    falados = [i for i, sp in zip(candidatos, spans)
+               if segmentos[i].narracao or (sp is not None and sp[2] >= 0.5)]
+    if len(falados) != len(candidatos):
+        spans, conf = alinhar([texto_alinhavel(segmentos[i]) for i in falados], palavras)
+    if conf < 0.3:
+        aviso("o roteiro quase não bate com o que foi dito no áudio; dividi o áudio proporcionalmente ao "
+              "tamanho de cada cena. Confira o resultado ou use o modo só-áudio.")
+    else:
+        print(f"Alinhamento do roteiro com o áudio: {conf * 100:.0f}% das palavras casaram.")
+    ini = {i: sp for i, sp in zip(falados, spans)}
+    ordem = list(falados)
+    # Limites contínuos entre trechos falados: meio da pausa entre o fim de um e o início do próximo.
+    lim = [0.0]
+    for k in range(1, len(ordem)):
+        fim_ant, ini_prox = ini[ordem[k - 1]][1], ini[ordem[k]][0]
+        meio = melhor_corte(palavras, fim_ant, ini_prox)
+        lim.append(min(max(meio, lim[-1] + 0.3), total))
+    lim.append(total)
+    fim_de = {i: lim[k + 1] for k, i in enumerate(ordem)}
+    itens: list[Item] = []
+    pos = 0.0
+    for idx, seg in enumerate(segmentos):
+        if idx in fim_de:
+            b = max(fim_de[idx], pos + 0.3)
+            itens.append(Item(seg, pos, b))
+            pos = b
+            continue
+        if continuo and seg.tipo == "corte":
+            proximo = next((j for j in ordem if j > idx), None)
+            limite = fim_de[proximo] if proximo is not None else total
+            clipe = para_segundos(seg.fim or "0") - para_segundos(seg.inicio or "0")
+            d = min(clipe, limite - pos - (1.2 if proximo is not None else 0.0))
+            if d >= 1.0:
+                itens.append(Item(seg, pos, pos + d, janela=True))
+                pos += d
+                continue
+        itens.append(Item(seg))
+    return itens
+
+
+def palavras_do_trecho(palavras: list, a: float, b: float) -> list[tuple[float, float, str]]:
+    """Palavras cujo meio cai em [a, b), com o tempo relativo ao início do trecho."""
+    return [(max(0.0, p[0] - a), min(b - a, p[1] - a), p[2]) for p in palavras if a <= (p[0] + p[1]) / 2 < b]
+
+
+def _tempo_srt(t: float) -> str:
+    ms = int(round(max(0.0, t) * 1000))
+    return f"{ms // 3600000:02d}:{ms // 60000 % 60:02d}:{ms // 1000 % 60:02d},{ms % 1000:03d}"
+
+
+def gerar_srt(palavras: list[tuple[float, float, str]], destino: Path) -> bool:
+    """Legendas por frase (quebra em pontuação, pausa ou ~42 caracteres)."""
+    cues: list[list] = [[]]
+    for p in palavras:
+        atual = cues[-1]
+        if atual:
+            chars = sum(len(x[2]) + 1 for x in atual)
+            cjk = sum(largura_visual(c) == 2 for x in atual for c in x[2]) > len(atual)
+            if (p[0] - atual[-1][1] > 0.6 or chars + len(p[2]) > (22 if cjk else 42) or len(atual) >= 12
+                    or atual[-1][2].rstrip("\"')»”’").endswith(PONTUACAO_FINAL)):
+                cues.append([])
+        cues[-1].append(p)
+    cues = [c for c in cues if c]
+    if not cues:
+        return False
+    blocos = []
+    for n, c in enumerate(cues, start=1):
+        fim = c[-1][1] + 0.15
+        if n < len(cues):
+            fim = min(fim, cues[n][0][0])
+        fim = max(fim, c[0][0] + 0.2)
+        cjk = sum(largura_visual(ch) == 2 for x in c for ch in x[2]) > len(c)
+        texto = ("" if cjk else " ").join(x[2] for x in c)
+        blocos.append(f"{n}\n{_tempo_srt(c[0][0])} --> {_tempo_srt(fim)}\n{texto}\n")
+    destino.write_text("\n".join(blocos), encoding="utf-8")
+    return True
+
+
 # --------------------------------------------------------------------------
 # Principal
 # --------------------------------------------------------------------------
@@ -1098,10 +1502,12 @@ def carregar_env(caminhos: list[Path]) -> None:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Transforma um roteiro Markdown em um vídeo MP4 (H.264 + AAC).")
-    parser.add_argument("--roteiro", type=Path, default=DEFAULT_ROTEIRO, help="Caminho do arquivo Markdown.")
+    parser.add_argument("--roteiro", type=Path, default=None,
+                        help="Caminho do arquivo Markdown (opcional quando se usa --audio).")
     g = parser.add_argument_group("idioma e voz")
-    g.add_argument("--idioma", default=IDIOMA_PADRAO,
-                   help="pt, en, es, fr, it, de, ja, zh, ko, ar, hi... ou BCP-47 (pt-PT, en-GB). 'auto' detecta.")
+    g.add_argument("--idioma", default=None,
+                   help="pt, en, es, fr, it, de, ja, zh, ko, ar, hi... ou BCP-47 (pt-PT, en-GB). 'auto' detecta. "
+                        "Padrão: pt (com --audio, o idioma é detectado na fala).")
     g.add_argument("--voz", default=None, help="Voz do edge-tts (substitui a escolhida por --idioma).")
     g.add_argument("--listar-vozes", nargs="?", const="", metavar="FILTRO", help="Lista as vozes e sai.")
     g = parser.add_argument_group("visual")
@@ -1119,6 +1525,17 @@ def main() -> None:
     g.add_argument("--legendar-trechos", action="store_true",
                    help="Legenda também os cortes do YouTube com faster-whisper (local, opcional).")
     g.add_argument("--modelo-whisper", default="small", help="tiny, base, small, medium... (padrão: small)")
+    g = parser.add_argument_group("voz gravada (requer faster-whisper)")
+    g.add_argument("--audio", type=Path, default=None,
+                   help="Narração já gravada (mp3, wav, m4a, ogg/opus ou um vídeo, usando o áudio dele). "
+                        "Com --roteiro, alinha as cenas ao áudio; sem --roteiro, cria as cenas sozinho.")
+    g.add_argument("--audio-continuo", action="store_true",
+                   help="A voz continua por cima dos cortes do YouTube (áudio original abaixado). "
+                        "Padrão: a voz pausa durante o corte.")
+    g.add_argument("--limpar-audio", action="store_true",
+                   help="Filtro de ruído (passa-altas + afftdn) e normalização para -14 LUFS.")
+    g.add_argument("--cortar-silencios", action="store_true", help="Encurta silêncios longos da gravação.")
+    g.add_argument("--sem-titulos", action="store_true", help="No modo só-áudio, não mostra títulos nas cenas.")
     g = parser.add_argument_group("vídeos-fonte")
     g.add_argument("--video-fonte", type=Path, default=None,
                    help="Vídeo local usado em todas as minutagens e quadros, em vez do YouTube.")
@@ -1135,36 +1552,72 @@ def main() -> None:
         return
 
     exigir_ffmpeg()
-    if "__ROTEIRO__" in str(args.roteiro):
+    audio_arq: Path | None = None
+    if args.audio:
+        audio_arq = args.audio.expanduser()
+        audio_arq = (Path.cwd() / audio_arq).resolve() if not audio_arq.is_absolute() else audio_arq.resolve()
+        if not audio_arq.is_file():
+            erro(f"Áudio não encontrado: {audio_arq}")
+        exigir_whisper()
+    elif args.audio_continuo or args.limpar_audio or args.cortar_silencios:
+        erro("--audio-continuo, --limpar-audio e --cortar-silencios só funcionam com --audio arquivo.")
+    if args.roteiro is None and "__ROTEIRO__" not in str(DEFAULT_ROTEIRO):
+        args.roteiro = DEFAULT_ROTEIRO
+    if args.roteiro is None and audio_arq is None:
         candidatos = sorted(PASTA_SCRIPT.parent.glob("*.md"))
         if len(candidatos) != 1:
-            erro("Informe o roteiro: python gerar_video.py --roteiro caminho/do/roteiro.md")
+            erro("Informe o roteiro: python gerar_video.py --roteiro caminho/do/roteiro.md "
+                 "(ou --audio narracao.mp3 para criar o vídeo só a partir da sua voz)")
         args.roteiro = candidatos[0]
         print(f"Roteiro: {args.roteiro}")
-    roteiro = args.roteiro.expanduser()
-    roteiro = (Path.cwd() / roteiro).resolve() if not roteiro.is_absolute() else roteiro.resolve()
-    if not roteiro.is_file():
-        erro(f"Arquivo de roteiro não encontrado: {roteiro}")
-    carregar_env([Path.cwd() / ".env", PASTA_SCRIPT / ".env", roteiro.parent / ".env"])
+    roteiro: Path | None = None
+    if args.roteiro is not None:
+        roteiro = args.roteiro.expanduser()
+        roteiro = (Path.cwd() / roteiro).resolve() if not roteiro.is_absolute() else roteiro.resolve()
+        if not roteiro.is_file():
+            erro(f"Arquivo de roteiro não encontrado: {roteiro}")
+    base_dir = roteiro.parent if roteiro else audio_arq.parent  # type: ignore[union-attr]
+    carregar_env([Path.cwd() / ".env", PASTA_SCRIPT / ".env", base_dir / ".env"])
 
     largura, altura = analisar_resolucao(args.resolucao)
     vertical = altura > largura
-    saida_dir = roteiro.parent / "video-output"
+    saida_dir = base_dir / "video-output"
     trabalho = saida_dir / "trabalho"
     cache_ilustra = saida_dir / "ilustracoes"
     trabalho.mkdir(parents=True, exist_ok=True)
 
-    segmentos = parsear_roteiro(roteiro.read_text(encoding="utf-8"), roteiro.parent)
+    # Voz gravada: prepara o áudio e transcreve (tempo de cada palavra, com pontuação).
+    master: Path | None = None
+    palavras_audio: list = []
+    total_audio = 0.0
+    idioma = (args.idioma or ("auto" if audio_arq else IDIOMA_PADRAO)).strip()
+    if audio_arq:
+        master = preparar_audio(audio_arq, trabalho, args.limpar_audio, args.cortar_silencios, args.forcar)
+        total_audio = duracao(master)
+        dica = None if idioma.lower() == "auto" else idioma
+        palavras_audio, lingua = transcrever_audio(master, trabalho, dica, args.modelo_whisper, args.forcar)
+        palavras_audio = _agrupar_pontuacao(palavras_audio)
+        if idioma.lower() == "auto":
+            idioma = lingua
+            print(f"Idioma detectado na fala: {idioma}")
+        print(f"Áudio: {total_audio:.1f} s, {len(palavras_audio)} palavras transcritas.")
+
+    limites: list[float] = []
+    if roteiro is not None:
+        segmentos = parsear_roteiro(roteiro.read_text(encoding="utf-8"), roteiro.parent)
+    else:
+        segmentos, limites = montar_cenas_audio(palavras_audio, total_audio, idioma, args.ilustrar,
+                                                not args.sem_titulos)
+        print(f"Modo só-áudio: {len(segmentos)} cena(s) criada(s) a partir da fala.")
     if not segmentos:
         erro("O roteiro não gerou nenhum segmento. Use títulos, minutagens (00:01:20-00:01:45), quadros "
              "(quadro 00:01:23.5), listas ou parágrafos. Veja o exemplo no README.")
     texto_total = "\n".join(s.titulo + "\n" + "\n".join(s.textos) + "\n" + s.narracao for s in segmentos)
 
-    idioma = args.idioma.strip()
     if idioma.lower() == "auto":
         idioma = detectar_idioma(" ".join(s.narracao for s in segmentos) or texto_total)
         print(f"Idioma detectado: {idioma}")
-    precisa_narracao = any(s.narracao for s in segmentos if s.tipo != "corte")
+    precisa_narracao = audio_arq is None and any(s.narracao for s in segmentos if s.tipo != "corte")
     voz = args.voz or (resolver_voz(idioma) if precisa_narracao else VOZES_PADRAO.get(idioma.lower(), ""))
     if precisa_narracao:
         print(f"Voz da narração: {voz}")
@@ -1242,9 +1695,20 @@ def main() -> None:
             baixados[seg.fonte] = destino
         return baixados[seg.fonte]
 
+    if audio_arq and roteiro is not None:
+        plano = planejar_audio(segmentos, palavras_audio, total_audio, args.audio_continuo)
+    elif audio_arq:
+        plano = [Item(s, limites[k], limites[k + 1]) for k, s in enumerate(segmentos)]
+    else:
+        plano = [Item(s) for s in segmentos]
+
     creditos: list[str] = []
     finais: list[Path] = []
-    for i, seg in enumerate(segmentos, start=1):
+    palavras_srt: list[tuple[float, float, str]] = []
+    t_acum = 0.0
+    for i, item in enumerate(plano, start=1):
+        seg = item.seg
+        palavras: list = []
         destino = trabalho / f"seg_{i:03d}.mp4"
         texto = montar_texto_slide(seg, colunas)
         textfile = None
@@ -1254,16 +1718,21 @@ def main() -> None:
         legendas = not args.sem_legenda
 
         if seg.tipo in ("slide", "quadro"):
-            audio, palavras = None, []
-            if seg.narracao:
-                print(f"Narração do segmento {i}...")
-                audio, palavras = narrar_com_cache(seg.narracao, trabalho, voz, args.forcar)
-            if audio:
-                dur = max(DURACAO_MIN_SLIDE, duracao(audio) + MARGEM_AUDIO)
-            elif seg.tipo == "quadro":
-                dur = seg.duracao_quadro or args.duracao_quadro
+            audio, palavras, audio_ss = None, [], None
+            if item.a is not None and master is not None:  # voz gravada
+                audio, audio_ss = master, item.a
+                dur = item.b - item.a  # type: ignore[operator]
+                palavras = palavras_do_trecho(palavras_audio, item.a, item.b)  # type: ignore[arg-type]
             else:
-                dur = DURACAO_MIN_SLIDE + 0.6 * max(len(seg.textos), 1)
+                if seg.narracao and audio_arq is None:
+                    print(f"Narração do segmento {i}...")
+                    audio, palavras = narrar_com_cache(seg.narracao, trabalho, voz, args.forcar)
+                if audio:
+                    dur = max(DURACAO_MIN_SLIDE, duracao(audio) + MARGEM_AUDIO)
+                elif seg.tipo == "quadro":
+                    dur = seg.duracao_quadro or args.duracao_quadro
+                else:
+                    dur = DURACAO_MIN_SLIDE + 0.6 * max(len(seg.textos), 1)
 
             fundo: tuple[str, Path] | None = None
             if seg.tipo == "quadro":
@@ -1298,8 +1767,8 @@ def main() -> None:
                                 trabalho / f"legenda_{i:03d}.ass", dur)
             posicao = "topo" if ass else "centro"
             extra = filtro_sobreposicoes(largura, altura, textfile, fonte_titulo, posicao, fundo is not None, ass)
-            print(f"Renderizando {'quadro' if seg.tipo == 'quadro' else 'slide'} {i}/{len(segmentos)}...")
-            renderizar_fundo(destino, largura, altura, dur, audio, fundo, extra, i)
+            print(f"Renderizando {'quadro' if seg.tipo == 'quadro' else 'slide'} {i}/{len(plano)}...")
+            renderizar_fundo(destino, largura, altura, dur, audio, fundo, extra, i, audio_ss)
         else:
             if video_local is None and seg.fonte and not eh_local(seg.fonte) and args.somente_trechos:
                 origem = trabalho / f"trecho_{id_fonte(seg.fonte)}_{seg.inicio}_{seg.fim}.mp4".replace(":", "-")
@@ -1308,6 +1777,18 @@ def main() -> None:
             else:
                 origem, inicio, fim = origem_de(seg), seg.inicio, seg.fim
             ass = None
+            if item.janela and master is not None:  # voz gravada por cima do corte
+                palavras = palavras_do_trecho(palavras_audio, item.a, item.b)  # type: ignore[arg-type]
+                ass = gerar_ass(palavras, largura, altura, estilo, familia_legenda, cor,
+                                trabalho / f"legenda_{i:03d}.ass", item.b - item.a) if (legendas and palavras) else None  # type: ignore[operator]
+                extra = filtro_sobreposicoes(largura, altura, textfile, fonte_titulo, "topo" if ass else "base",
+                                             False, ass)
+                print(f"Recortando trecho {i}/{len(plano)} com a sua voz por cima ({seg.inicio}-{seg.fim})...")
+                renderizar_corte_voz(origem, destino, largura, altura, inicio, item.b - item.a, master, item.a, extra)  # type: ignore[operator]
+                finais.append(destino)
+                palavras_srt += [(t_acum + a, t_acum + b, w) for a, b, w in palavras]
+                t_acum += duracao(destino)
+                continue
             if legendas and args.legendar_trechos:
                 palavras = transcrever(origem, inicio, fim, trabalho, idioma, args.modelo_whisper)
                 dur_corte = (para_segundos(fim) - para_segundos(inicio)) if inicio and fim else duracao(origem)
@@ -1315,13 +1796,17 @@ def main() -> None:
                                 trabalho / f"legenda_{i:03d}.ass", dur_corte) if palavras else None
             extra = filtro_sobreposicoes(largura, altura, textfile, fonte_titulo, "topo" if ass else "base",
                                          False, ass)
-            print(f"Recortando trecho {i}/{len(segmentos)} ({seg.inicio}-{seg.fim})...")
+            print(f"Recortando trecho {i}/{len(plano)} ({seg.inicio}-{seg.fim})...")
             renderizar_corte(origem, destino, largura, altura, inicio, fim, extra)
         finais.append(destino)
+        palavras_srt += [(t_acum + a, t_acum + b, w) for a, b, w in palavras]
+        t_acum += duracao(destino)
 
     final = saida_dir / "video_final.mp4"
     print("Unindo os segmentos em video_final.mp4...")
     concatenar(finais, final, trabalho)
+    if gerar_srt(palavras_srt, saida_dir / "legendas.srt"):
+        print(f"Legendas: {saida_dir / 'legendas.srt'}")
     arquivo_creditos = saida_dir / "creditos.txt"
     linhas_credito = ["Créditos das ilustrações (Pexels/Pixabay):", *creditos] if creditos else []
     if PASTA_FONTES.is_dir() and any(PASTA_FONTES.glob("OFL-*.txt")):

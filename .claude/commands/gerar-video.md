@@ -1,7 +1,7 @@
 ---
-description: Transforma um roteiro Markdown em vídeo MP4 dinâmico na máquina do usuário (yt-dlp + FFmpeg + edge-tts), com cortes precisos do YouTube, quadros congelados, legendas animadas estilo karaokê com fontes profissionais e ilustrações do Pexels/Pixabay. Usa quase nenhum token: o Claude só entrega os comandos.
-argument-hint: [caminho-do-roteiro.md] [idioma opcional, ex.: en]
-when_to_use: Use quando o usuário quiser transformar um roteiro Markdown em vídeo MP4 local, rodar /gerar-video, recortar trechos ou quadros de vídeos do YouTube, gerar legendas animadas, narração em outro idioma, ilustrar com imagens de banco ou preparar a publicação do vídeo nas redes.
+description: Transforma um roteiro Markdown em vídeo MP4 dinâmico na máquina do usuário (yt-dlp + FFmpeg + edge-tts), com cortes precisos do YouTube, quadros congelados, legendas animadas estilo karaokê com fontes profissionais e ilustrações do Pexels/Pixabay. Aceita a sua própria voz já gravada (--audio), com ou sem roteiro. Usa quase nenhum token: o Claude só entrega os comandos.
+argument-hint: [caminho-do-roteiro.md] [--audio narracao.mp3] [idioma opcional, ex.: en]
+when_to_use: Use quando o usuário quiser transformar um roteiro Markdown em vídeo MP4 local, rodar /gerar-video, recortar trechos ou quadros de vídeos do YouTube, gerar legendas animadas, narração em outro idioma, usar a voz do próprio usuário já gravada (mp3, wav, m4a, ogg do WhatsApp) com ou sem roteiro, ilustrar com imagens de banco ou preparar a publicação do vídeo nas redes.
 allowed-tools: Read, Glob
 ---
 
@@ -9,9 +9,9 @@ Prepare o usuário para transformar o roteiro indicado em `$ARGUMENTS` em um ví
 
 ## Antes de começar
 
-1. Se `$ARGUMENTS` estiver vazio, peça o caminho do arquivo `.md` e **pare**.
-2. O primeiro argumento é o caminho do roteiro. Um segundo argumento opcional é o idioma (`pt`, `en`, `es`, `fr`, `it`, `de`, `ja`, `zh`, `ko`, `ar`, `hi`, uma tag BCP-47 como `pt-PT`, ou `auto`). Sem ele, use `pt`.
-3. Confira com Glob se o roteiro existe. Se não existir, avise e **pare**.
+1. Se `$ARGUMENTS` estiver vazio, peça o caminho do arquivo `.md` (ou do áudio da narração) e **pare**.
+2. O primeiro argumento é o caminho do roteiro. Se for um arquivo de áudio ou vídeo (`.mp3`, `.wav`, `.m4a`, `.ogg`, `.opus`, `.aac`, `.flac`, `.mp4`...), é a **voz já gravada** do usuário: use o modo só-áudio (veja abaixo). Se o usuário citar um roteiro **e** um áudio, use os dois. Um segundo argumento opcional é o idioma (`pt`, `en`, `es`, `fr`, `it`, `de`, `ja`, `zh`, `ko`, `ar`, `hi`, uma tag BCP-47 como `pt-PT`, ou `auto`). Sem ele, use `pt`.
+3. Confira com Glob se os arquivos existem. Se não existir, avise e **pare**.
 4. Você pode ler o roteiro **só** para escolher as flags (por exemplo, se tem links do YouTube, `quadro`, `![busca: ...]` ou se parece um vídeo vertical). Nunca repita, resuma ou cite o conteúdo dele.
 
 ## Regras estritas de economia de tokens
@@ -30,6 +30,16 @@ Prepare o usuário para transformar o roteiro indicado em `$ARGUMENTS` em um ví
 - `![descrição](foto.jpg)`: imagem local como fundo da cena.
 - Frontmatter YAML, outros comentários HTML e blocos de código são ignorados.
 
+## Voz gravada pelo usuário (`--audio`)
+
+Quando o usuário já tem a narração gravada (a própria voz, em mp3, wav, m4a, ogg/opus do WhatsApp, ou um vídeo cujo áudio será usado):
+
+- **Só áudio** (sem `.md`): `python gerar_video.py --audio narracao.ogg`. O script transcreve com faster-whisper (idioma detectado sozinho), divide em cenas por frases e pausas, escolhe título e termo de busca de cada cena e anima as legendas com o tempo real de cada palavra.
+- **Roteiro + áudio**: `python gerar_video.py --roteiro roteiro.md --audio narracao.mp3`. Cada cena do `.md` é alinhada ao trecho falado correspondente (alinhamento aproximado das palavras, ou divisão proporcional se não casar). Os cortes e quadros do YouTube continuam entrando; por padrão a voz pausa durante o corte, e `--audio-continuo` mantém a voz por cima dele, com o áudio original abaixado.
+- `--limpar-audio` (filtro de ruído e volume em -14 LUFS), `--cortar-silencios` (encurta pausas longas) e `--modelo-whisper tiny|base|small|medium|large-v3` (padrão `small`).
+- Exige `pip install faster-whisper` (pesado; só para este modo). Também gera `legendas.srt` ao lado do vídeo.
+- Você nunca ouve, transcreve nem envia o áudio: apenas entregue os comandos. O áudio fica no computador do usuário.
+
 ## Formato da resposta
 
 Responda ao usuário **apenas** com:
@@ -43,10 +53,11 @@ Responda ao usuário **apenas** com:
 2. Criar o venv e instalar: `python3 -m venv .venv`, `source .venv/bin/activate` (Windows: `python -m venv .venv` e `.\.venv\Scripts\Activate.ps1`), depois `pip install -r requirements.txt`. É preciso ter o FFmpeg instalado.
 3. O comando de execução, com o caminho real do roteiro e só as flags que fazem sentido, por exemplo:
    `python gerar_video.py --roteiro "../roteiro.md" --resolucao 1080x1920 --estilo-legenda tiktok`
-   Acrescente `--idioma XX` se não for pt, e `--ilustrar` se o roteiro tiver `![busca: ...]` ou `<!-- imagem/video: ... -->`.
+   Com voz gravada, acrescente `--audio caminho/da/voz.ext` (sem `--roteiro` se o usuário não tiver roteiro) e avise que precisa de `pip install faster-whisper`. Acrescente `--idioma XX` se não for pt, e `--ilustrar` se o roteiro tiver `![busca: ...]` ou `<!-- imagem/video: ... -->`.
 4. Uma linha opcional com as outras flags:
    - `--estilo-legenda tiktok|impacto|classico|minimal`, `--fonte-legenda`, `--cor-destaque "#FFE600"`, `--sem-legenda`
    - `--ilustrar video`, `--provedor pexels|pixabay`
+   - `--audio-continuo`, `--limpar-audio`, `--cortar-silencios`, `--modelo-whisper`, `--sem-titulos`
    - `--legendar-trechos` (legenda os cortes com faster-whisper; requer `pip install faster-whisper`)
    - `--somente-trechos`, `--cookies-navegador chrome` (se o YouTube pedir verificação), `--video-fonte`, `--duracao-quadro`, `--voz`, `--forcar`
 5. Se usar `--ilustrar`: chave gratuita em https://www.pexels.com/api/ (ou https://pixabay.com/api/docs/), na linha `PEXELS_API_KEY=` de um `.env` em `video-output/`. Sem chave, o vídeo sai com fundo liso. Os créditos ficam em `creditos.txt`.
