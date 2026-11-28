@@ -2,46 +2,72 @@
 
 # 🎬 `/gerar-video` skill for Claude Code
 
-Turn any Markdown file (lesson plans, scripts, summaries, study notes) into a dynamic MP4 video with **Python**, **yt-dlp**, **FFmpeg** and **edge-tts**, **without burning tokens** on downloading or rendering. Narration defaults to Brazilian Portuguese and works in dozens of languages.
+Turn any Markdown file (lesson plans, scripts, summaries, study notes) into a dynamic MP4 video with **Python**, **yt-dlp**, **FFmpeg** and **edge-tts**, **without spending tokens** on downloading or rendering. Narration defaults to Brazilian Portuguese and works in dozens of languages.
 
-The skill only writes a local script. Your own computer downloads, cuts, narrates and assembles the video. Publishing to social networks is **optional**, done by you with a separate script and official APIs.
+**New in v2:**
+- ✂️ **Exact YouTube cuts** with millisecond precision, several clips per link and several links per script.
+- 🖼️ **Freeze frames:** `frame 00:01:23.5` becomes a still with a Ken Burns effect and narration on top.
+- 💬 **Animated karaoke-style captions** (the spoken word is highlighted and pops), in professional fonts: Poppins, Montserrat, Anton, Bebas Neue.
+- 🌄 **Automatic illustrations** from free Pexels or Pixabay photos and videos, with a gentle zoom and credits.
+- 🎙️ **Captions on clips** (optional), transcribed on your computer with faster-whisper.
 
 ## How it works
 
-1. The skill reads your `.md` and creates `video-output/gerar_video.py` and `video-output/requirements.txt` next to it.
-2. You run the script in your terminal (**zero tokens** spent on rendering).
-3. The script parses the script file, caches YouTube sources, builds text slides with narration and assembles `video_final.mp4` (H.264 + AAC).
-4. Optionally, publish with `publicar.py` (YouTube, Instagram, Facebook, Threads, TikTok, X, LinkedIn, Pinterest).
+1. In Claude Code, `/gerar-video script.md` replies **only with the commands** to download the official script ([`scripts/gerar_video.py`](scripts/gerar_video.py)) and run it. Claude doesn't rewrite the script, so almost no tokens are used.
+2. You run the script in your terminal. It reads the script file, downloads and trims the videos, narrates the text, builds the animated captions and illustrations, and assembles `video_final.mp4` (H.264 + AAC), all on your computer.
+3. Optionally, publish with `publicar.py` (YouTube, Instagram, Facebook, Threads, TikTok, X, LinkedIn, Pinterest).
 
 ## Script convention
 
 | In the `.md` | In the video |
 | --- | --- |
-| YouTube link (`youtube.com`, `youtu.be`, `/shorts/`) | Source video (downloaded once, cached as `fonte.mp4`) |
-| Timestamps `00:01:20-00:01:45` (or `1:20-1:45`) | A cut of that range, with original audio |
-| Headings (`#`, `##`) and lists (`-`, `1.`) | On-screen text (centered on slides, bottom on cuts) |
-| Paragraphs | edge-tts narration (on slides) |
+| `#` / `##` headings and lists (`-`, `1.`) | Start a scene; the text appears on screen |
+| Paragraphs | Narration (edge-tts) with animated captions |
+| YouTube link (`youtube.com`, `youtu.be`, `/shorts/`) or `fonte: my-video.mp4` | Source video. There can be several; each cut uses the last one mentioned before it |
+| `00:01:20.500-00:01:25.250`, `1:20-1:45` | Exact cut of that range, with the original audio. Milliseconds and multiple cuts per link are supported |
+| `frame 1:23.5 for 4s` · `quadro 00:01:23.5 por 4s` | Freezes that frame with Ken Burns; the scene's narration plays over it |
+| `![busca: sunlight]` · `<!-- imagem: forest -->` · `<!-- video: ocean -->` | Pexels/Pixabay background for the scene (with `--ilustrar`). Without a term, the heading is used |
+| `![description](photo.jpg)` | Local image as the scene background |
 
-See [`exemplo/roteiro-exemplo.md`](exemplo/roteiro-exemplo.md).
+YAML frontmatter, other HTML comments and code blocks are ignored. Full example: [`exemplo/roteiro-exemplo.md`](exemplo/roteiro-exemplo.md).
+
+```markdown
+# Photosynthesis in one minute
+<!-- imagem: rainforest -->
+
+Photosynthesis turns light, water and carbon dioxide into energy and oxygen.
+
+## See it in action
+https://www.youtube.com/watch?v=YOUR_VIDEO_A
+00:01:20.500-00:01:25.250
+00:02:03-00:02:07.8
+
+## A frame to look at
+frame 00:01:23.5 for 4s
+
+Notice the leaf detail at this moment.
+```
 
 ## Requirements
 
-- [Claude Code](https://docs.anthropic.com/en/docs/claude-code)
+- [Claude Code](https://docs.anthropic.com/en/docs/claude-code) (or run the scripts directly, without Claude)
 - **Python 3.10+**
-- **FFmpeg** (with `ffprobe`) on your `PATH`: Windows `winget install Gyan.FFmpeg`, macOS `brew install ffmpeg`, Debian/Ubuntu `sudo apt install ffmpeg`.
+- **FFmpeg** (with `ffprobe`) on your `PATH`. Common builds include `libass`, which the animated captions need. Windows: `winget install Gyan.FFmpeg` · macOS: `brew install ffmpeg` · Debian/Ubuntu: `sudo apt install ffmpeg`
 
 ## Installing the skill
 
-Global (Linux/macOS): `mkdir -p ~/.claude/commands && cp .claude/commands/gerar-video.md ~/.claude/commands/`
-
-Global (Windows PowerShell):
+```bash
+# Linux / macOS
+mkdir -p ~/.claude/commands && cp .claude/commands/gerar-video.md ~/.claude/commands/
+```
 
 ```powershell
+# Windows (PowerShell)
 New-Item -ItemType Directory -Force -Path "$env:USERPROFILE\.claude\commands"
 Copy-Item ".claude\commands\gerar-video.md" "$env:USERPROFILE\.claude\commands\"
 ```
 
-Per project: keep the file at `.claude/commands/gerar-video.md` inside the project.
+To use it in a single project, keep the file at `.claude/commands/gerar-video.md` inside that project.
 
 ## Usage
 
@@ -49,31 +75,51 @@ Per project: keep the file at `.claude/commands/gerar-video.md` inside the proje
 /gerar-video path/to/script.md en
 ```
 
-Then run the commands it gives you:
+The skill replies only with the commands. In short (Linux/macOS):
 
 ```bash
-cd path/to/video-output
-python3 -m venv .venv && source .venv/bin/activate   # Windows: python -m venv .venv; .\.venv\Scripts\Activate.ps1
+mkdir -p video-output && cd video-output
+curl -fsSLO https://raw.githubusercontent.com/assumcaonerd/claude-skill-gerar-video/main/scripts/gerar_video.py \
+     -O https://raw.githubusercontent.com/assumcaonerd/claude-skill-gerar-video/main/scripts/requirements.txt
+python3 -m venv .venv && source .venv/bin/activate
 pip install -r requirements.txt
-python gerar_video.py --idioma en
+python gerar_video.py --roteiro ../script.md --idioma en --resolucao 1080x1920
 ```
 
-The scripts are also in [`scripts/`](scripts/) if you want to use them without Claude Code.
+On Windows, download the files with `foreach ($f in "gerar_video.py","requirements.txt") { Invoke-WebRequest "https://raw.githubusercontent.com/assumcaonerd/claude-skill-gerar-video/main/scripts/$f" -OutFile $f }` and activate the venv with `.\.venv\Scripts\Activate.ps1`. Without `--roteiro`, the script uses the only `.md` in the folder above `video-output/`.
 
 ## `gerar_video.py` options
 
-| Option | Default | Purpose |
+| Option | Default | What it does |
 | --- | --- | --- |
-| `--idioma` | `pt` | Narration language: `pt`, `en`, `es`, `fr`, `it`, `de`, `ja`, `zh`, `ko`, `ar`, `hi`… or BCP-47 (`en-GB`, `es-ES`). `auto` detects with langdetect (falls back to pt-BR) |
-| `--voz` | by language | Specific voice, e.g. `en-GB-RyanNeural` |
-| `--listar-vozes [FILTER]` | — | List voices (e.g. `--listar-vozes en`) |
-| `--fonte` | automatic | `.ttf/.otf/.ttc` font for on-screen text |
+| `--roteiro` | the `.md` one folder up | Script file path |
+| `--idioma` | `pt` | Narration language (`en`, `es`, `fr`, `ja`…, a BCP-47 tag such as `en-GB`, or `auto`) |
+| `--voz` | per language | A specific voice, e.g. `en-US-JennyNeural` |
+| `--listar-vozes [FILTER]` | — | List voices |
 | `--resolucao` | `1920x1080` | `1080x1920` for Reels, Shorts and TikTok |
-| `--video-fonte` | — | Use a local video instead of downloading from YouTube |
-| `--somente-trechos` | off | Download only the timestamps (`yt-dlp --download-sections`) |
+| `--estilo-legenda` | `tiktok` | Caption style: `tiktok`, `impacto`, `classico`, `minimal` |
+| `--fonte-legenda` | from the style | `poppins`, `poppins-semibold`, `montserrat`, `anton`, `bebas`, or a `.ttf/.otf` file |
+| `--cor-destaque` | from the style | Colour of the spoken word, e.g. `"#FFE600"` |
+| `--sem-legenda` | off | No captions |
+| `--legendar-trechos` | off | Also caption the clips by transcribing them with faster-whisper (`pip install faster-whisper`) |
+| `--modelo-whisper` | `small` | `tiny`, `base`, `small`, `medium`, `large-v3` |
+| `--ilustrar [imagem\|video]` | off | Pexels/Pixabay backgrounds for narrated scenes |
+| `--provedor` | `auto` | `pexels`, `pixabay` or `auto` |
+| `--fonte` | automatic | Font for on-screen headings |
+| `--video-fonte` | — | Local video for the cuts instead of YouTube |
+| `--somente-trechos` | off | Download only the clips (`--download-sections --force-keyframes-at-cuts`) |
+| `--cookies-navegador` | — | Use your browser cookies (`chrome`, `firefox`, `edge`…) when YouTube asks you to sign in |
+| `--duracao-quadro` | `4` | Default seconds for each `frame` without `for Ns` |
 | `--forcar` | off | Ignore the cache |
 
-Non-Latin scripts (Japanese, Chinese, Korean, Arabic, Hebrew, Hindi, Thai…) are detected and a matching font is searched on Windows, macOS and Linux. Use `--fonte` if none is found. Arabic, Hebrew and Indic scripts need an FFmpeg build with `libharfbuzz`/`libfribidi`.
+**Caption styles.** Captions are synced word by word with the narration (using edge-tts word timings) and rendered by FFmpeg's `libass`. `tiktok`: Poppins ExtraBold, upper case, 3 words at a time, yellow highlight. `impacto`: Anton, 2 big words, cyan. `classico`: Poppins SemiBold on a dark band. `minimal`: Montserrat with a thin outline. The fonts come from Google Fonts under the SIL Open Font License; the script downloads them to `fontes/` on first run, along with their licence text. On vertical videos, captions sit above the TikTok/Reels button area.
+
+**Illustrations.** Get a free key at [pexels.com/api](https://www.pexels.com/api/) (or [pixabay.com/api/docs](https://pixabay.com/api/docs/)) and put it in a `.env` file in `video-output/` as `PEXELS_API_KEY=...` (see [`scripts/.env.example`](scripts/.env.example)). Then run with `--ilustrar` (photos) or `--ilustrar video` (clips). Files are cached in `video-output/ilustracoes/` and author credits go to `video-output/creditos.txt`. Without a key, you get a plain background and a warning.
+
+**Troubleshooting.**
+- *YouTube says "Sign in to confirm you're not a bot":* run `pip install -U yt-dlp` and add `--cookies-navegador chrome`. Or download the video legally and use `--video-fonte file.mp4`.
+- *Captions are missing:* your FFmpeg needs `libass`.
+- *Glyphs are missing:* use `--fonte` with a Noto font for that language.
 
 ## Optional publishing (`publicar.py`)
 

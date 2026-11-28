@@ -2,46 +2,72 @@
 
 # 🎬 Skill `/gerar-video` para Claude Code
 
-Convierte cualquier archivo Markdown (planes de clase, guiones, resúmenes o apuntes) en un video MP4 dinámico con **Python**, **yt-dlp**, **FFmpeg** y **edge-tts**, **sin gastar tokens** en la descarga ni en el renderizado. La narración sale por defecto en portugués de Brasil y funciona en decenas de idiomas.
+Convierte cualquier archivo Markdown (planes de clase, guiones, resúmenes, apuntes) en un video MP4 dinámico con **Python**, **yt-dlp**, **FFmpeg** y **edge-tts**, **sin gastar tokens** en la descarga ni en el renderizado. La narración sale por defecto en portugués de Brasil y funciona en decenas de idiomas.
 
-La skill solo escribe un script local. Tu propia computadora descarga, recorta, narra y monta el video. Publicar en redes es **opcional**, lo haces tú con un script aparte y APIs oficiales.
+**Novedades de la v2:**
+- ✂️ **Cortes exactos** de YouTube, con precisión de milisegundos, varios tramos por enlace y varios enlaces por guion.
+- 🖼️ **Fotograma congelado:** `fotograma 00:01:23.5` se convierte en una imagen con efecto Ken Burns y la narración encima.
+- 💬 **Subtítulos animados estilo karaoke** (la palabra que se dice se resalta y "salta"), con fuentes profesionales: Poppins, Montserrat, Anton, Bebas Neue.
+- 🌄 **Ilustraciones automáticas** con fotos y videos gratuitos de Pexels o Pixabay, con zoom suave y créditos.
+- 🎙️ **Subtítulos en los cortes** (opcional), transcritos en tu computadora con faster-whisper.
 
 ## Cómo funciona
 
-1. La skill lee tu `.md` y crea `video-output/gerar_video.py` y `video-output/requirements.txt` junto a él.
-2. Ejecutas el script en tu terminal (**cero tokens** en el renderizado).
-3. El script interpreta el guion, guarda en caché el video de YouTube, genera diapositivas con texto y narración, y arma `video_final.mp4` (H.264 + AAC).
-4. Si quieres, publicas con `publicar.py` (YouTube, Instagram, Facebook, Threads, TikTok, X, LinkedIn, Pinterest).
+1. En Claude Code, `/gerar-video guion.md` responde **solo con los comandos** para descargar el script oficial ([`scripts/gerar_video.py`](scripts/gerar_video.py)) y ejecutarlo. Claude no reescribe el script, así que casi no gasta tokens.
+2. Ejecutas el script en tu terminal. Lee el guion, descarga y recorta los videos, narra los textos, crea los subtítulos animados y las ilustraciones y arma `video_final.mp4` (H.264 + AAC), todo en tu computadora.
+3. Si quieres, publica con `publicar.py` (YouTube, Instagram, Facebook, Threads, TikTok, X, LinkedIn, Pinterest).
 
 ## Convención del guion
 
 | En el `.md` | En el video |
 | --- | --- |
-| Enlace de YouTube (`youtube.com`, `youtu.be`, `/shorts/`) | Video fuente (se descarga una vez, caché en `fonte.mp4`) |
-| Tiempos `00:01:20-00:01:45` (o `1:20-1:45`) | Corte de ese tramo, con el audio original |
-| Títulos (`#`, `##`) y listas (`-`, `1.`) | Texto en pantalla |
-| Párrafos | Narración con edge-tts (en las diapositivas) |
+| `#` / `##` (títulos) y listas (`-`, `1.`) | Empiezan una escena; el texto aparece en pantalla |
+| Párrafos | Narración (edge-tts) con subtítulos animados |
+| Enlace de YouTube (`youtube.com`, `youtu.be`, `/shorts/`) o `fonte: mi-video.mp4` | Video fuente. Puede haber varios; cada corte usa el último mencionado antes de él |
+| `00:01:20.500-00:01:25.250`, `1:20-1:45` | Corte exacto de ese tramo, con el audio original. Acepta milisegundos y varios cortes por enlace |
+| `fotograma 1:23.5 durante 4s` · `quadro 00:01:23.5 por 4s` | Congela ese fotograma con Ken Burns; la narración de la escena suena encima |
+| `![busca: luz del sol]` · `<!-- imagem: bosque -->` · `<!-- video: mar -->` | Fondo de Pexels/Pixabay para la escena (con `--ilustrar`). Sin término, usa el título |
+| `![descripción](foto.jpg)` | Imagen local como fondo de la escena |
 
-Ejemplo completo en [`exemplo/roteiro-exemplo.md`](exemplo/roteiro-exemplo.md).
+Se ignoran el frontmatter YAML, otros comentarios HTML y los bloques de código. Ejemplo completo: [`exemplo/roteiro-exemplo.md`](exemplo/roteiro-exemplo.md).
+
+```markdown
+# La fotosíntesis en un minuto
+<!-- imagem: selva tropical -->
+
+La fotosíntesis transforma luz, agua y dióxido de carbono en energía y oxígeno.
+
+## Míralo en acción
+https://www.youtube.com/watch?v=TU_VIDEO_A
+00:01:20.500-00:01:25.250
+00:02:03-00:02:07.8
+
+## Un fotograma para observar
+fotograma 00:01:23.5 durante 4s
+
+Fíjate en el detalle de la hoja en este momento.
+```
 
 ## Requisitos
 
-- [Claude Code](https://docs.anthropic.com/en/docs/claude-code)
+- [Claude Code](https://docs.anthropic.com/en/docs/claude-code) (o usa los scripts directamente, sin Claude)
 - **Python 3.10+**
-- **FFmpeg** (con `ffprobe`) en el `PATH`: Windows `winget install Gyan.FFmpeg`, macOS `brew install ffmpeg`, Debian/Ubuntu `sudo apt install ffmpeg`.
+- **FFmpeg** (con `ffprobe`) en el `PATH`. Las versiones habituales incluyen `libass`, que los subtítulos animados necesitan. Windows: `winget install Gyan.FFmpeg` · macOS: `brew install ffmpeg` · Debian/Ubuntu: `sudo apt install ffmpeg`
 
 ## Instalación de la skill
 
-Global (Linux/macOS): `mkdir -p ~/.claude/commands && cp .claude/commands/gerar-video.md ~/.claude/commands/`
-
-Global (Windows PowerShell):
+```bash
+# Linux / macOS
+mkdir -p ~/.claude/commands && cp .claude/commands/gerar-video.md ~/.claude/commands/
+```
 
 ```powershell
+# Windows (PowerShell)
 New-Item -ItemType Directory -Force -Path "$env:USERPROFILE\.claude\commands"
 Copy-Item ".claude\commands\gerar-video.md" "$env:USERPROFILE\.claude\commands\"
 ```
 
-Por proyecto: deja el archivo en `.claude/commands/gerar-video.md` dentro del proyecto.
+Para usarla solo en un proyecto, deja el archivo en `.claude/commands/gerar-video.md` dentro de ese proyecto.
 
 ## Uso
 
@@ -49,31 +75,51 @@ Por proyecto: deja el archivo en `.claude/commands/gerar-video.md` dentro del pr
 /gerar-video ruta/al/guion.md es
 ```
 
-Luego ejecuta los comandos que te da:
+La skill responde solo con los comandos. En resumen (Linux/macOS):
 
 ```bash
-cd ruta/al/video-output
-python3 -m venv .venv && source .venv/bin/activate   # Windows: python -m venv .venv; .\.venv\Scripts\Activate.ps1
+mkdir -p video-output && cd video-output
+curl -fsSLO https://raw.githubusercontent.com/assumcaonerd/claude-skill-gerar-video/main/scripts/gerar_video.py \
+     -O https://raw.githubusercontent.com/assumcaonerd/claude-skill-gerar-video/main/scripts/requirements.txt
+python3 -m venv .venv && source .venv/bin/activate
 pip install -r requirements.txt
-python gerar_video.py --idioma es
+python gerar_video.py --roteiro ../guion.md --idioma es --resolucao 1080x1920
 ```
 
-Los scripts también están en [`scripts/`](scripts/).
+En Windows, descarga los archivos con `foreach ($f in "gerar_video.py","requirements.txt") { Invoke-WebRequest "https://raw.githubusercontent.com/assumcaonerd/claude-skill-gerar-video/main/scripts/$f" -OutFile $f }` y activa el venv con `.\.venv\Scripts\Activate.ps1`. Sin `--roteiro`, el script usa el único `.md` de la carpeta que está encima de `video-output/`.
 
 ## Opciones de `gerar_video.py`
 
-| Opción | Por defecto | Función |
+| Opción | Por defecto | Qué hace |
 | --- | --- | --- |
-| `--idioma` | `pt` | Idioma de la narración: `pt`, `en`, `es`, `fr`, `it`, `de`, `ja`… o BCP-47 (`es-ES`, `es-AR`). `auto` detecta con langdetect (vuelve a pt-BR) |
-| `--voz` | según el idioma | Voz concreta, p. ej. `es-ES-AlvaroNeural` |
-| `--listar-vozes [FILTRO]` | — | Lista las voces (p. ej. `--listar-vozes es`) |
-| `--fonte` | automática | Fuente `.ttf/.otf/.ttc` para el texto en pantalla |
+| `--roteiro` | el `.md` de la carpeta superior | Ruta del guion |
+| `--idioma` | `pt` | Idioma de la narración (`es`, `en`, `fr`, `ja`…, una etiqueta BCP-47 como `es-ES`, o `auto`) |
+| `--voz` | según el idioma | Voz concreta, p. ej. `es-ES-ElviraNeural` |
+| `--listar-vozes [FILTRO]` | — | Lista las voces |
 | `--resolucao` | `1920x1080` | `1080x1920` para Reels, Shorts y TikTok |
-| `--video-fonte` | — | Usa un video local en vez de descargarlo de YouTube |
-| `--somente-trechos` | desactivado | Descarga solo los tramos (`yt-dlp --download-sections`) |
+| `--estilo-legenda` | `tiktok` | Estilo: `tiktok`, `impacto`, `classico`, `minimal` |
+| `--fonte-legenda` | del estilo | `poppins`, `poppins-semibold`, `montserrat`, `anton`, `bebas` o un archivo `.ttf/.otf` |
+| `--cor-destaque` | del estilo | Color de la palabra que se dice, p. ej. `"#FFE600"` |
+| `--sem-legenda` | desactivado | Sin subtítulos |
+| `--legendar-trechos` | desactivado | Subtitula también los cortes, transcribiéndolos con faster-whisper (`pip install faster-whisper`) |
+| `--modelo-whisper` | `small` | `tiny`, `base`, `small`, `medium`, `large-v3` |
+| `--ilustrar [imagem\|video]` | desactivado | Fondos de Pexels/Pixabay en las escenas narradas |
+| `--provedor` | `auto` | `pexels`, `pixabay` o `auto` |
+| `--fonte` | automática | Fuente de los títulos en pantalla |
+| `--video-fonte` | — | Video local para los cortes en lugar de YouTube |
+| `--somente-trechos` | desactivado | Descarga solo los tramos (`--download-sections --force-keyframes-at-cuts`) |
+| `--cookies-navegador` | — | Usa las cookies de tu navegador (`chrome`, `firefox`, `edge`…) cuando YouTube pide verificación |
+| `--duracao-quadro` | `4` | Segundos por defecto de cada `fotograma` sin `durante Ns` |
 | `--forcar` | desactivado | Ignora la caché |
 
-Las escrituras no latinas (japonés, chino, coreano, árabe, hebreo, hindi, tailandés…) se detectan y el script busca una fuente compatible en Windows, macOS y Linux. Si no la encuentra, usa `--fonte`.
+**Estilos de subtítulos.** Los subtítulos se sincronizan palabra por palabra con la narración (usando los tiempos de cada palabra que da edge-tts) y los dibuja el `libass` de FFmpeg. `tiktok`: Poppins ExtraBold, mayúsculas, 3 palabras a la vez, resaltado amarillo. `impacto`: Anton, 2 palabras grandes, cian. `classico`: Poppins SemiBold sobre una franja oscura. `minimal`: Montserrat con contorno fino. Las fuentes vienen de Google Fonts con la licencia SIL Open Font License; el script las descarga en `fontes/` la primera vez, junto con el texto de la licencia. En los videos verticales, los subtítulos quedan por encima de los botones de TikTok/Reels.
+
+**Ilustraciones.** Consigue una clave gratuita en [pexels.com/api](https://www.pexels.com/api/) (o en [pixabay.com/api/docs](https://pixabay.com/api/docs/)) y ponla en un archivo `.env` dentro de `video-output/` como `PEXELS_API_KEY=...` (ver [`scripts/.env.example`](scripts/.env.example)). Ejecuta con `--ilustrar` (fotos) o `--ilustrar video` (clips). Los archivos se guardan en caché en `video-output/ilustracoes/`, y los créditos de los autores van a `video-output/creditos.txt`. Sin clave, sale un fondo liso con un aviso.
+
+**Solución de problemas.**
+- *YouTube dice "Sign in to confirm you're not a bot":* ejecuta `pip install -U yt-dlp` y añade `--cookies-navegador chrome`. O descarga el video legalmente y usa `--video-fonte archivo.mp4`.
+- *No aparecen los subtítulos:* tu FFmpeg necesita `libass`.
+- *Faltan caracteres:* usa `--fonte` con una fuente Noto de ese idioma.
 
 ## Publicación opcional (`publicar.py`)
 
