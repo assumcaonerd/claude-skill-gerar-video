@@ -10,6 +10,7 @@ Convierte cualquier archivo Markdown (planes de clase, guiones, resúmenes, apun
 - 💬 **Subtítulos animados estilo karaoke** (la palabra que se dice se resalta y "salta"), con fuentes profesionales: Poppins, Montserrat, Anton, Bebas Neue.
 - 🌄 **Ilustraciones automáticas** con fotos y videos gratuitos de Pexels o Pixabay, con zoom suave y créditos.
 - 🎙️ **Subtítulos en los cortes** (opcional), transcritos en tu computadora con faster-whisper.
+- 🗣️ **Usa tu propia voz:** entrega la narración ya grabada (mp3, wav, m4a, ogg de WhatsApp…), con o sin guion, y el video sale con escenas, ilustraciones y subtítulos sincronizados con tu voz.
 
 ## Cómo funciona
 
@@ -93,7 +94,7 @@ En Windows, descarga los archivos con `foreach ($f in "gerar_video.py","requirem
 | Opción | Por defecto | Qué hace |
 | --- | --- | --- |
 | `--roteiro` | el `.md` de la carpeta superior | Ruta del guion |
-| `--idioma` | `pt` | Idioma de la narración (`es`, `en`, `fr`, `ja`…, una etiqueta BCP-47 como `es-ES`, o `auto`) |
+| `--idioma` | `pt` (con `--audio`: detectado en el habla) | Idioma de la narración (`es`, `en`, `fr`, `ja`…, una etiqueta BCP-47 como `es-ES`, o `auto`) |
 | `--voz` | según el idioma | Voz concreta, p. ej. `es-ES-ElviraNeural` |
 | `--listar-vozes [FILTRO]` | — | Lista las voces |
 | `--resolucao` | `1920x1080` | `1080x1920` para Reels, Shorts y TikTok |
@@ -103,6 +104,11 @@ En Windows, descarga los archivos con `foreach ($f in "gerar_video.py","requirem
 | `--sem-legenda` | desactivado | Sin subtítulos |
 | `--legendar-trechos` | desactivado | Subtitula también los cortes, transcribiéndolos con faster-whisper (`pip install faster-whisper`) |
 | `--modelo-whisper` | `small` | `tiny`, `base`, `small`, `medium`, `large-v3` |
+| `--audio` | — | **Tu voz ya grabada** (mp3, wav, m4a, ogg/opus o un video, usando su audio). Con `--roteiro`, alinea las escenas al audio; sin él, crea las escenas solo. Requiere faster-whisper |
+| `--audio-continuo` | desactivado | La voz sigue sobre los cortes de YouTube (audio original atenuado). Sin la opción, la voz hace una pausa durante el corte |
+| `--limpar-audio` | desactivado | Reduce el ruido (paso alto + `afftdn`) y normaliza a -14 LUFS |
+| `--cortar-silencios` | desactivado | Acorta los silencios largos de la grabación |
+| `--sem-titulos` | desactivado | En el modo solo audio, no muestra el título automático de cada escena |
 | `--ilustrar [imagem\|video]` | desactivado | Fondos de Pexels/Pixabay en las escenas narradas |
 | `--provedor` | `auto` | `pexels`, `pixabay` o `auto` |
 | `--fonte` | automática | Fuente de los títulos en pantalla |
@@ -120,6 +126,32 @@ En Windows, descarga los archivos con `foreach ($f in "gerar_video.py","requirem
 - *YouTube dice "Sign in to confirm you're not a bot":* ejecuta `pip install -U yt-dlp` y añade `--cookies-navegador chrome`. O descarga el video legalmente y usa `--video-fonte archivo.mp4`.
 - *No aparecen los subtítulos:* tu FFmpeg necesita `libass`.
 - *Faltan caracteres:* usa `--fonte` con una fuente Noto de ese idioma.
+
+## Usa tu propia voz
+
+¿Ya grabaste la narración? Entrega el audio en lugar de la voz sintética. Funciona con mp3, wav, m4a, ogg/opus (los audios de WhatsApp) e incluso con un video (solo se usa su audio). La transcripción se hace **en tu computadora** con [faster-whisper](https://github.com/SYSTRAN/faster-whisper); el audio no sale de tu equipo. Instala una vez: `pip install faster-whisper`. El modelo se descarga la primera vez (el `small`, por defecto, ronda los 500 MB; usa `--modelo-whisper tiny` o `base` para algo más ligero, `medium`/`large-v3` para más precisión).
+
+**1. Solo el audio, sin guion:**
+
+```bash
+python gerar_video.py --audio mi-voz.ogg --resolucao 1080x1920 --ilustrar
+```
+
+El idioma se detecta en el habla. El script transcribe con el tiempo de cada palabra, divide en escenas por frases y pausas (unos 6 segundos cada una), elige para cada escena un título corto y palabras clave para buscar la ilustración (con `--ilustrar` y una clave de Pexels/Pixabay) y anima los subtítulos conservando la puntuación de la transcripción.
+
+**2. Guion y audio:**
+
+```bash
+python gerar_video.py --roteiro guion.md --audio mi-voz.mp3 --resolucao 1080x1920
+```
+
+Cada escena del `.md` se alinea con el tramo hablado correspondiente: el script compara las palabras del guion con las de la transcripción y, si casi nada coincide, reparte el audio en proporción al tamaño de cada escena. No hace falta leer el texto palabra por palabra. Los títulos y las listas aparecen mientras se dice la parte correspondiente; un título sin habla (por ejemplo `## Resumen` con una lista que no leíste) se convierte en una diapositiva extra de pocos segundos. Los cortes y fotogramas de YouTube siguen entrando en el orden del guion. Por defecto, **tu voz hace una pausa durante el corte** y continúa después; con `--audio-continuo`, sigue hablando sobre el corte, con el audio original atenuado mientras hablas. Ejemplo en [`exemplo/roteiro-com-audio.md`](exemplo/roteiro-com-audio.md).
+
+**Tratamiento del audio (opcional):** `--limpar-audio` (reducción de ruido y volumen uniforme a -14 LUFS) y `--cortar-silencios` (acorta las pausas largas).
+
+En ambos modos, los subtítulos animados siguen tu voz palabra por palabra y el script guarda `video-output/legendas.srt` junto al video (también en los videos con voz sintética). Si falta `faster-whisper`, el script indica el comando de instalación.
+
+Límites: la transcripción puede equivocarse con nombres propios y términos técnicos (el texto de los subtítulos viene de ella, no de tu guion), y el alineamiento es aproximado.
 
 ## Publicación opcional (`publicar.py`)
 

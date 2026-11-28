@@ -10,6 +10,7 @@ Transforme qualquer arquivo Markdown (planos de aula, roteiros, resumos, estudos
 - 💬 **Legendas animadas estilo karaokê** (palavra destacada que "pula"), com fontes profissionais: Poppins, Montserrat, Anton, Bebas Neue.
 - 🌄 **Ilustrações automáticas** com fotos e vídeos gratuitos do Pexels ou do Pixabay, com zoom suave e créditos.
 - 🎙️ **Legendas nos cortes** (opcional), transcritas no seu computador com faster-whisper.
+- 🗣️ **Use a sua própria voz:** entregue a narração já gravada (mp3, wav, m4a, ogg do WhatsApp…), com ou sem roteiro, e o vídeo sai com cenas, ilustrações e legendas sincronizadas com a sua fala.
 
 ## Como funciona
 
@@ -112,7 +113,7 @@ Sem `--roteiro`, o script usa o único `.md` da pasta acima de `video-output/`.
 | Opção | Padrão | Função |
 | --- | --- | --- |
 | `--roteiro` | o `.md` da pasta acima | Caminho do roteiro |
-| `--idioma` | `pt` | Idioma da narração: `pt`, `en`, `es`, `fr`, `it`, `de`, `ja`, `zh`, `ko`, `ar`, `hi`… ou uma tag BCP-47 (`pt-PT`, `en-GB`). `auto` detecta pelo texto |
+| `--idioma` | `pt` (com `--audio`: detectado na fala) | Idioma da narração: `pt`, `en`, `es`, `fr`, `it`, `de`, `ja`, `zh`, `ko`, `ar`, `hi`… ou uma tag BCP-47 (`pt-PT`, `en-GB`). `auto` detecta pelo texto |
 | `--voz` | conforme o idioma | Voz específica, ex.: `pt-BR-FranciscaNeural` |
 | `--listar-vozes [FILTRO]` | — | Lista as vozes (ex.: `--listar-vozes es`) |
 | `--resolucao` | `1920x1080` | `1080x1920` para Reels, Shorts e TikTok |
@@ -122,6 +123,11 @@ Sem `--roteiro`, o script usa o único `.md` da pasta acima de `video-output/`.
 | `--sem-legenda` | desligado | Não gera legendas |
 | `--legendar-trechos` | desligado | Legenda também os cortes, transcrevendo o áudio com faster-whisper (`pip install faster-whisper`) |
 | `--modelo-whisper` | `small` | `tiny`, `base`, `small`, `medium`, `large-v3` |
+| `--audio` | — | **Sua voz já gravada** (mp3, wav, m4a, ogg/opus ou um vídeo, usando o áudio dele). Com `--roteiro`, alinha as cenas ao áudio; sem `--roteiro`, cria as cenas sozinho. Requer faster-whisper |
+| `--audio-continuo` | desligado | A voz continua por cima dos cortes do YouTube (áudio original abaixado). Sem a opção, a voz pausa durante o corte |
+| `--limpar-audio` | desligado | Reduz ruído (passa-altas + `afftdn`) e normaliza para -14 LUFS |
+| `--cortar-silencios` | desligado | Encurta silêncios longos da gravação |
+| `--sem-titulos` | desligado | No modo só-áudio, não mostra o título automático de cada cena |
 | `--ilustrar [imagem\|video]` | desligado | Fundos do Pexels/Pixabay nas cenas narradas (padrão: `imagem`) |
 | `--provedor` | `auto` | `pexels`, `pixabay` ou `auto` (o primeiro com chave no `.env`) |
 | `--fonte` | automática | Fonte dos títulos na tela (útil para escritas não latinas) |
@@ -155,6 +161,34 @@ Cada cena narrada ganha um fundo buscado pelo termo de `![busca: ...]` ou do com
 Vozes padrão: `pt` → `pt-BR-AntonioNeural`, `en` → `en-US-AndrewNeural`, `es` → `es-MX-JorgeNeural`, `fr` → `fr-FR-HenriNeural`, `it` → `it-IT-DiegoNeural`, `de` → `de-DE-ChristophNeural`, `ja` → `ja-JP-KeitaNeural`. Para outras línguas, o script consulta a lista do edge-tts.
 
 **Escritas não latinas:** o script detecta a escrita do texto (japonês, chinês, coreano, árabe, hebraico, hindi, tailandês…) e procura uma fonte compatível no Windows, no macOS e no Linux. Se não achar, use `--fonte`. Árabe, hebraico e escritas indianas exigem um FFmpeg com `libharfbuzz`/`libfribidi`.
+
+## Usar sua própria voz
+
+Já gravou a narração? Entregue o áudio no lugar da voz sintética. Funciona com mp3, wav, m4a, ogg/opus (os áudios do WhatsApp) e até com um vídeo (o script usa só o áudio dele). A transcrição é feita **no seu computador**, com o [faster-whisper](https://github.com/SYSTRAN/faster-whisper); nada do áudio é enviado para fora. Instale uma vez: `pip install faster-whisper`. Na primeira vez, o modelo é baixado (o `small`, padrão, tem cerca de 500 MB; use `--modelo-whisper tiny` ou `base` para algo mais leve, ou `medium`/`large-v3` para mais precisão).
+
+**1. Só o áudio, sem roteiro:**
+
+```bash
+python gerar_video.py --audio minha-voz.ogg --resolucao 1080x1920 --ilustrar
+```
+
+O idioma é detectado na fala. O script transcreve com o tempo de cada palavra, divide em cenas por frases e pausas (cerca de 6 segundos cada), escolhe em cada cena um título curto e as palavras-chave para buscar a ilustração (com `--ilustrar` e uma chave do Pexels/Pixabay) e anima as legendas com a pontuação da transcrição.
+
+**2. Roteiro e áudio:**
+
+```bash
+python gerar_video.py --roteiro roteiro.md --audio minha-voz.mp3 --resolucao 1080x1920
+```
+
+Cada cena do `.md` é alinhada ao trecho falado correspondente: o script compara as palavras do roteiro com as da transcrição e, se quase nada casar, divide o áudio proporcionalmente ao tamanho de cada cena. Você não precisa ler o texto palavra por palavra. Os títulos e as listas aparecem no tempo da fala correspondente; um título sem fala (por exemplo `## Resumo` com uma lista que você não leu) vira um slide extra de poucos segundos. Os cortes e quadros do YouTube continuam entrando na ordem do roteiro. Por padrão, **a sua voz pausa durante o corte** e continua depois; com `--audio-continuo`, ela segue falando por cima do corte, com o áudio original abaixado enquanto você fala. Um exemplo está em [`exemplo/roteiro-com-audio.md`](exemplo/roteiro-com-audio.md).
+
+**Tratamento do áudio (opcional):**
+- `--limpar-audio`: filtro de ruído e volume uniforme (-14 LUFS, padrão das redes).
+- `--cortar-silencios`: encurta pausas longas.
+
+Nos dois modos, as legendas animadas seguem a sua voz palavra por palavra e o script grava `video-output/legendas.srt` ao lado do vídeo (também nos vídeos com voz sintética). Se o `faster-whisper` não estiver instalado, o script avisa com o comando de instalação.
+
+Limites: a transcrição pode errar nomes próprios e termos técnicos (o texto das legendas vem dela, não do roteiro), e o alinhamento é aproximado.
 
 ## Publicação opcional (`publicar.py`)
 

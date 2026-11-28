@@ -10,6 +10,7 @@ Turn any Markdown file (lesson plans, scripts, summaries, study notes) into a dy
 - 💬 **Animated karaoke-style captions** (the spoken word is highlighted and pops), in professional fonts: Poppins, Montserrat, Anton, Bebas Neue.
 - 🌄 **Automatic illustrations** from free Pexels or Pixabay photos and videos, with a gentle zoom and credits.
 - 🎙️ **Captions on clips** (optional), transcribed on your computer with faster-whisper.
+- 🗣️ **Use your own voice:** supply narration you already recorded (mp3, wav, m4a, WhatsApp ogg…), with or without a script, and get scenes, illustrations and captions synced to your speech.
 
 ## How it works
 
@@ -93,7 +94,7 @@ On Windows, download the files with `foreach ($f in "gerar_video.py","requiremen
 | Option | Default | What it does |
 | --- | --- | --- |
 | `--roteiro` | the `.md` one folder up | Script file path |
-| `--idioma` | `pt` | Narration language (`en`, `es`, `fr`, `ja`…, a BCP-47 tag such as `en-GB`, or `auto`) |
+| `--idioma` | `pt` (with `--audio`: detected from speech) | Narration language (`en`, `es`, `fr`, `ja`…, a BCP-47 tag such as `en-GB`, or `auto`) |
 | `--voz` | per language | A specific voice, e.g. `en-US-JennyNeural` |
 | `--listar-vozes [FILTER]` | — | List voices |
 | `--resolucao` | `1920x1080` | `1080x1920` for Reels, Shorts and TikTok |
@@ -103,6 +104,11 @@ On Windows, download the files with `foreach ($f in "gerar_video.py","requiremen
 | `--sem-legenda` | off | No captions |
 | `--legendar-trechos` | off | Also caption the clips by transcribing them with faster-whisper (`pip install faster-whisper`) |
 | `--modelo-whisper` | `small` | `tiny`, `base`, `small`, `medium`, `large-v3` |
+| `--audio` | — | **Your recorded voice** (mp3, wav, m4a, ogg/opus, or a video whose audio is used). With `--roteiro`, scenes are aligned to the audio; without it, scenes are built automatically. Needs faster-whisper |
+| `--audio-continuo` | off | The voice keeps playing over YouTube cuts (original audio ducked). Without it, the voice pauses during the cut |
+| `--limpar-audio` | off | Noise reduction (high-pass + `afftdn`) and loudness normalisation to -14 LUFS |
+| `--cortar-silencios` | off | Shorten long silences in the recording |
+| `--sem-titulos` | off | In audio-only mode, hide the automatic scene titles |
 | `--ilustrar [imagem\|video]` | off | Pexels/Pixabay backgrounds for narrated scenes |
 | `--provedor` | `auto` | `pexels`, `pixabay` or `auto` |
 | `--fonte` | automatic | Font for on-screen headings |
@@ -120,6 +126,32 @@ On Windows, download the files with `foreach ($f in "gerar_video.py","requiremen
 - *YouTube says "Sign in to confirm you're not a bot":* run `pip install -U yt-dlp` and add `--cookies-navegador chrome`. Or download the video legally and use `--video-fonte file.mp4`.
 - *Captions are missing:* your FFmpeg needs `libass`.
 - *Glyphs are missing:* use `--fonte` with a Noto font for that language.
+
+## Use your own voice
+
+Already recorded the narration? Pass the audio instead of the synthetic voice. It works with mp3, wav, m4a, ogg/opus (WhatsApp voice notes) and even a video file (only its audio is used). Transcription runs **on your computer** with [faster-whisper](https://github.com/SYSTRAN/faster-whisper); the audio never leaves your machine. Install once: `pip install faster-whisper`. The model downloads on first use (the default `small` is about 500 MB; use `--modelo-whisper tiny` or `base` for lighter, `medium`/`large-v3` for more accuracy).
+
+**1. Audio only, no script:**
+
+```bash
+python gerar_video.py --audio my-voice.ogg --resolucao 1080x1920 --ilustrar
+```
+
+The language is detected from the speech. The script transcribes with per-word timestamps, splits the speech into scenes by sentences and pauses (about 6 seconds each), picks a short title and search keywords for each scene (illustrations need `--ilustrar` and a Pexels/Pixabay key) and animates the captions, keeping the punctuation from the transcription.
+
+**2. Script and audio:**
+
+```bash
+python gerar_video.py --roteiro script.md --audio my-voice.mp3 --resolucao 1080x1920
+```
+
+Each scene of the `.md` is aligned to the matching spoken part: the script compares the words of the script with the transcript, and if almost nothing matches it splits the audio in proportion to each scene's length. You don't have to read the text word for word. Titles and lists appear while the matching part is spoken; a title with no speech (for example `## Summary` with a list you never read) becomes a short extra slide. YouTube cuts and frames are still inserted in script order. By default **your voice pauses during the cut** and continues afterwards; with `--audio-continuo` it keeps talking over the cut while the original audio is ducked. See [`exemplo/roteiro-com-audio.md`](exemplo/roteiro-com-audio.md).
+
+**Audio cleanup (optional):** `--limpar-audio` (denoise and even loudness at -14 LUFS) and `--cortar-silencios` (shorten long pauses).
+
+In both modes the animated captions follow your voice word by word, and the script writes `video-output/legendas.srt` next to the video (also for synthetic-voice videos). If `faster-whisper` is missing, the script tells you the install command.
+
+Limits: the transcript may misspell names and technical terms (caption text comes from it, not from your script), and alignment is approximate.
 
 ## Optional publishing (`publicar.py`)
 
