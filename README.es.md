@@ -110,7 +110,10 @@ En Windows, descarga los archivos con `foreach ($f in "gerar_video.py","requirem
 | `--audio` | — | **Tu voz ya grabada** (mp3, wav, m4a, ogg/opus o un video, usando su audio). Con `--roteiro`, alinea las escenas al audio; sin él, crea las escenas solo. Requiere faster-whisper |
 | `--audio-continuo` | desactivado | La voz sigue sobre los cortes de YouTube (audio original atenuado). Sin la opción, la voz hace una pausa durante el corte |
 | `--limpar-audio` | desactivado | Reduce el ruido (paso alto + `afftdn`) y normaliza a -14 LUFS |
-| `--cortar-silencios` | desactivado | Acorta los silencios largos de la grabación |
+| `--cortar-silencios` | desactivado | Acorta los silencios largos de la narración grabada (`--audio`) y también **dentro de los cortes de video** (imagen y audio al mismo ritmo). En los cortes, por defecto: pausas de más de 0,6 s, dejando 0,15 s de respiro |
+| `--silencio-min` | `0.6` | Duración mínima (s) de un silencio para recortarlo en los tramos de video |
+| `--silencio-respiro` | `0.15` | Segundos de silencio que se conservan al inicio y al final de cada pausa |
+| `--silencio-limiar` | `-35` | Umbral en dB de `silencedetect` en los cortes. En un ambiente ruidoso, prueba `-30` o `-25` |
 | `--sem-titulos` | desactivado | En el modo solo audio, no muestra el título automático de cada escena |
 | `--ilustrar [imagem\|video]` | desactivado | Fondos de Pexels/Pixabay en las escenas narradas |
 | `--provedor` | `auto` | `pexels`, `pixabay` o `auto` |
@@ -154,10 +157,10 @@ Cada `corte_01.md`, `corte_02.md`… ya está en el formato que espera `gerar_vi
 4. Renderiza cada guion en 9:16, con subtítulos en el audio original y, en YouTube, descargando solo el tramo:
 
 ```bash
-python scripts/gerar_video.py --roteiro cortes-trabalho/corte_01.md --resolucao 1080x1920 --enquadramento centro --legendar-trechos --estilo-legenda tiktok --somente-trechos
+python scripts/gerar_video.py --roteiro cortes-trabalho/corte_01.md --resolucao 1080x1920 --enquadramento centro --legendar-trechos --estilo-legenda tiktok --somente-trechos --cortar-silencios
 ```
 
-El MP4 sale en `cortes-trabalho/video-output/video_final.mp4`. Cópialo o cámbiale el nombre antes de renderizar el siguiente corte, o se sobrescribirá. `--legendar-trechos` y `--somente-trechos` ya existían en `gerar_video.py`: el primero transcribe el audio original con faster-whisper y anima los subtítulos; el segundo hace que yt-dlp descargue solo el intervalo.
+El MP4 sale en `cortes-trabalho/video-output/video_final.mp4`. Cópialo o cámbiale el nombre antes de renderizar el siguiente corte, o se sobrescribirá. `--legendar-trechos` transcribe el audio original (después de quitar las pausas, si usaste `--cortar-silencios`) y anima los subtítulos; `--somente-trechos` hace que yt-dlp descargue solo el intervalo. Pon entre comillas las rutas con espacios, emoji o corchetes.
 
 ## Usa tu propia voz
 
@@ -179,7 +182,7 @@ python gerar_video.py --roteiro guion.md --audio mi-voz.mp3 --resolucao 1080x192
 
 Cada escena del `.md` se alinea con el tramo hablado correspondiente: el script compara las palabras del guion con las de la transcripción y, si casi nada coincide, reparte el audio en proporción al tamaño de cada escena. No hace falta leer el texto palabra por palabra. Los títulos y las listas aparecen mientras se dice la parte correspondiente; un título sin habla (por ejemplo `## Resumen` con una lista que no leíste) se convierte en una diapositiva extra de pocos segundos. Los cortes y fotogramas de YouTube siguen entrando en el orden del guion. Por defecto, **tu voz hace una pausa durante el corte** y continúa después; con `--audio-continuo`, sigue hablando sobre el corte, con el audio original atenuado mientras hablas. Ejemplo en [`exemplo/roteiro-com-audio.md`](exemplo/roteiro-com-audio.md).
 
-**Tratamiento del audio (opcional):** `--limpar-audio` (reducción de ruido y volumen uniforme a -14 LUFS) y `--cortar-silencios` (acorta las pausas largas).
+**Tratamiento del audio (opcional):** `--limpar-audio` (reducción de ruido y volumen uniforme a -14 LUFS) y `--cortar-silencios` (acorta las pausas largas de la grabación y también dentro de los cortes de video, manteniendo la imagen y los subtítulos sincronizados).
 
 En ambos modos, los subtítulos animados siguen tu voz palabra por palabra y el script guarda `video-output/legendas.srt` junto al video (también en los videos con voz sintética). Si falta `faster-whisper`, el script indica el comando de instalación.
 

@@ -110,7 +110,10 @@ On Windows, download the files with `foreach ($f in "gerar_video.py","requiremen
 | `--audio` | — | **Your recorded voice** (mp3, wav, m4a, ogg/opus, or a video whose audio is used). With `--roteiro`, scenes are aligned to the audio; without it, scenes are built automatically. Needs faster-whisper |
 | `--audio-continuo` | off | The voice keeps playing over YouTube cuts (original audio ducked). Without it, the voice pauses during the cut |
 | `--limpar-audio` | off | Noise reduction (high-pass + `afftdn`) and loudness normalisation to -14 LUFS |
-| `--cortar-silencios` | off | Shorten long silences in the recording |
+| `--cortar-silencios` | off | Shorten long silences in recorded narration (`--audio`) and also **inside video cuts** (picture and sound together). Default on cuts: pauses longer than 0.6 s, leaving 0.15 s of padding |
+| `--silencio-min` | `0.6` | Minimum silence length (s) to remove from video cuts |
+| `--silencio-respiro` | `0.15` | Seconds of silence kept at the start and end of each removed pause |
+| `--silencio-limiar` | `-35` | `silencedetect` threshold in dB on cuts. In a noisy room, try `-30` or `-25` |
 | `--sem-titulos` | off | In audio-only mode, hide the automatic scene titles |
 | `--ilustrar [imagem\|video]` | off | Pexels/Pixabay backgrounds for narrated scenes |
 | `--provedor` | `auto` | `pexels`, `pixabay` or `auto` |
@@ -154,10 +157,10 @@ Each `corte_01.md`, `corte_02.md`… is already in the format `gerar_video.py` e
 4. Render each script at 9:16, captioning the original speech and, on YouTube, downloading only that range:
 
 ```bash
-python scripts/gerar_video.py --roteiro cortes-trabalho/corte_01.md --resolucao 1080x1920 --enquadramento centro --legendar-trechos --estilo-legenda tiktok --somente-trechos
+python scripts/gerar_video.py --roteiro cortes-trabalho/corte_01.md --resolucao 1080x1920 --enquadramento centro --legendar-trechos --estilo-legenda tiktok --somente-trechos --cortar-silencios
 ```
 
-The MP4 is written to `cortes-trabalho/video-output/video_final.mp4`. Copy or rename it before rendering the next clip, or it will be overwritten. `--legendar-trechos` and `--somente-trechos` already existed in `gerar_video.py`: the first transcribes the original audio with faster-whisper and animates the captions; the second makes yt-dlp download only the range.
+The MP4 is written to `cortes-trabalho/video-output/video_final.mp4`. Copy or rename it before rendering the next clip, or it will be overwritten. `--legendar-trechos` transcribes the original audio (after pause removal, if you used `--cortar-silencios`) and animates the captions; `--somente-trechos` makes yt-dlp download only the range. Quote paths that contain spaces, emoji or brackets.
 
 ## Use your own voice
 
@@ -179,7 +182,7 @@ python gerar_video.py --roteiro script.md --audio my-voice.mp3 --resolucao 1080x
 
 Each scene of the `.md` is aligned to the matching spoken part: the script compares the words of the script with the transcript, and if almost nothing matches it splits the audio in proportion to each scene's length. You don't have to read the text word for word. Titles and lists appear while the matching part is spoken; a title with no speech (for example `## Summary` with a list you never read) becomes a short extra slide. YouTube cuts and frames are still inserted in script order. By default **your voice pauses during the cut** and continues afterwards; with `--audio-continuo` it keeps talking over the cut while the original audio is ducked. See [`exemplo/roteiro-com-audio.md`](exemplo/roteiro-com-audio.md).
 
-**Audio cleanup (optional):** `--limpar-audio` (denoise and even loudness at -14 LUFS) and `--cortar-silencios` (shorten long pauses).
+**Audio cleanup (optional):** `--limpar-audio` (denoise and even loudness at -14 LUFS) and `--cortar-silencios` (shorten long pauses in the recording, and also inside video cuts, keeping picture and captions in sync).
 
 In both modes the animated captions follow your voice word by word, and the script writes `video-output/legendas.srt` next to the video (also for synthetic-voice videos). If `faster-whisper` is missing, the script tells you the install command.
 
