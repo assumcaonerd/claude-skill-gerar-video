@@ -3,7 +3,8 @@
 
 Recursos: narração em vários idiomas, legendas animadas palavra por palavra
 (ASS/libass), imagens ilustrativas com efeito Ken Burns (Pexels/Pixabay),
-cortes precisos de vídeos do YouTube e quadros congelados.
+cortes precisos de vídeos do YouTube e quadros congelados, enquadramento
+vertical (centro ou tela dividida) e curadoria de cortes de lives/podcasts.
 
 Projeto: https://github.com/assumcaonerd/claude-skill-gerar-video (licença MIT)
 """
@@ -42,7 +43,7 @@ DURACAO_MIN_SLIDE = 3.0
 MARGEM_AUDIO = 0.4
 PASTA_SCRIPT = Path(__file__).resolve().parent
 PASTA_FONTES = PASTA_SCRIPT / "fontes"
-USER_AGENT = "claude-skill-gerar-video/2.0 (+https://github.com/assumcaonerd/claude-skill-gerar-video)"
+USER_AGENT = "claude-skill-gerar-video/2.2 (+https://github.com/assumcaonerd/claude-skill-gerar-video)"
 
 # Voz padrão do edge-tts por idioma (código curto ou BCP-47). Tags que não
 # estão aqui são resolvidas consultando a lista de vozes do edge-tts.
@@ -480,6 +481,22 @@ def duracao(caminho: Path) -> float:
 
 def tem_audio(caminho: Path) -> bool:
     return bool(_ffprobe(["-select_streams", "a", "-show_entries", "stream=codec_type", "-of", "csv=p=0"], caminho))
+
+
+def dimensao_video(caminho: Path) -> tuple[int, int]:
+    saida = _ffprobe(
+        ["-select_streams", "v:0", "-show_entries", "stream=width,height", "-of", "csv=p=0:s=x"],
+        caminho,
+    )
+    m = re.fullmatch(r"(\d+)x(\d+)", saida.replace(",", "x").strip())
+    if not m:
+        return 0, 0
+    return int(m.group(1)), int(m.group(2))
+
+
+def fonte_horizontal(caminho: Path) -> bool:
+    largura, altura = dimensao_video(caminho)
+    return largura > altura
 
 
 def largura_visual(c: str) -> int:
@@ -1025,6 +1042,47 @@ def montar_vf(base: str, extra: str) -> str:
     return f"{base},{extra}" if extra else base
 
 
+def filtro_padrao_corte(largura: int, altura: int) -> str:
+    return (f"scale={largura}:{altura}:force_original_aspect_ratio=decrease,"
+            f"pad={largura}:{altura}:(ow-iw)/2:(oh-ih)/2,fps={FPS}")
+
+
+def filtro_centro_vertical(largura: int, altura: int) -> str:
+    """Recorta a faixa central no aspecto de saída (9:16 em 1080x1920) e escala."""
+    # Largura par: floor(ih * W/H / 2) * 2. Equivale ao crop=ih*(9/16) do usuário,
+    # com arredondamento seguro para yuv420p.
+    return (f"crop=floor(ih*{largura}/{altura}/2)*2:ih:"
+            f"(iw-floor(ih*{largura}/{altura}/2)*2)/2:0,"
+            f"scale={largura}:{altura},fps={FPS}")
+
+
+def filtro_dividido_vertical(largura: int, altura: int) -> str:
+    """Empilha as duas metades horizontais (podcast com 2 pessoas) em 9:16.
+
+    Precisa de -filter_complex (dois recortes do mesmo [0:v]).
+    """
+    meia = (altura // 2) - (altura // 2) % 2
+    metade = "floor(iw/4)*2"
+    return (
+        f"[0:v]crop={metade}:ih:0:0,scale={largura}:{meia}:force_original_aspect_ratio=increase,"
+        f"crop={largura}:{meia}[top];"
+        f"[0:v]crop={metade}:ih:iw-{metade}:0,scale={largura}:{meia}:force_original_aspect_ratio=increase,"
+        f"crop={largura}:{meia}[bot];"
+        f"[top][bot]vstack=inputs=2,fps={FPS}"
+    )
+
+
+def cadeia_enquadramento(largura: int, altura: int, origem: Path, modo: str) -> tuple[str, bool]:
+    """Devolve (filtro, usar_filter_complex). Só aplica centro/dividido em 9:16 com fonte 16:9."""
+    vertical = altura > largura
+    modo = (modo or "padrao").lower()
+    if not vertical or modo == "padrao" or not fonte_horizontal(origem):
+        return filtro_padrao_corte(largura, altura), False
+    if modo == "dividido":
+        return filtro_dividido_vertical(largura, altura), True
+    return filtro_centro_vertical(largura, altura), False
+
+
 def renderizar_fundo(destino: Path, largura: int, altura: int, dur: float, audio: Path | None,
                      fundo: tuple[str, Path] | None, extra: str, variante: int,
                      audio_ss: float | None = None) -> None:
@@ -1054,7 +1112,7 @@ def renderizar_fundo(destino: Path, largura: int, altura: int, dur: float, audio
 
 
 def renderizar_corte(origem: Path, destino: Path, largura: int, altura: int, inicio: str | None,
-                     fim: str | None, extra: str) -> None:
+                     fim: str | None, extra: str, enquadramento: str = "padrao") -> None:
     # -ss antes de -i com recodificação = corte preciso no quadro (não só em keyframes).
     cmd = ["ffmpeg", "-y", "-loglevel", "error"]
     if inicio is not None:
@@ -1062,14 +1120,23 @@ def renderizar_corte(origem: Path, destino: Path, largura: int, altura: int, ini
     if fim is not None:
         cmd += ["-to", fim]
     cmd += ["-i", str(origem)]
-    if tem_audio(origem):
-        cmd += ["-map", "0:v:0", "-map", "0:a:0"]
+    tem = tem_audio(origem)
+    if not tem:
+        cmd += ["-f", "lavfi", "-i", f"anullsrc=channel_layout=stereo:sample_rate={AUDIO_RATE}"]
+    base, complexo = cadeia_enquadramento(largura, altura, origem, enquadramento)
+    vf = montar_vf(base, extra)
+    if complexo:
+        # montar_vf entra no final da cadeia do vstack; o resultado é rotulado [v].
+        cmd += ["-filter_complex", f"{vf}[v]", "-map", "[v]", "-map", "0:a:0" if tem else "1:a:0"]
+        if not tem:
+            cmd += ["-shortest"]
     else:
-        cmd += ["-f", "lavfi", "-i", f"anullsrc=channel_layout=stereo:sample_rate={AUDIO_RATE}",
-                "-map", "0:v:0", "-map", "1:a:0", "-shortest"]
-    base = (f"scale={largura}:{altura}:force_original_aspect_ratio=decrease,"
-            f"pad={largura}:{altura}:(ow-iw)/2:(oh-ih)/2,fps={FPS}")
-    cmd += ["-vf", montar_vf(base, extra), *SAIDA_PADRAO, str(destino)]
+        if tem:
+            cmd += ["-map", "0:v:0", "-map", "0:a:0"]
+        else:
+            cmd += ["-map", "0:v:0", "-map", "1:a:0", "-shortest"]
+        cmd += ["-vf", vf]
+    cmd += [*SAIDA_PADRAO, str(destino)]
     rodar(cmd, f"O corte {destino.name}")
 
 
@@ -1092,22 +1159,29 @@ def concatenar(partes: list[Path], destino: Path, trabalho: Path) -> None:
 
 
 def renderizar_corte_voz(origem: Path, destino: Path, largura: int, altura: int, inicio: str | None,
-                         dur: float, voz: Path, voz_ss: float, extra: str) -> None:
+                         dur: float, voz: Path, voz_ss: float, extra: str,
+                         enquadramento: str = "padrao") -> None:
     """Corte com a voz gravada por cima e o áudio original abaixado (ducking) enquanto a voz fala."""
     cmd = ["ffmpeg", "-y", "-loglevel", "error"]
     if inicio is not None:
         cmd += ["-ss", inicio]
     cmd += ["-t", f"{dur:.3f}", "-i", str(origem), "-ss", f"{voz_ss:.3f}", "-t", f"{dur:.3f}", "-i", str(voz)]
-    base = (f"scale={largura}:{altura}:force_original_aspect_ratio=decrease,"
-            f"pad={largura}:{altura}:(ow-iw)/2:(oh-ih)/2,fps={FPS},tpad=stop_mode=clone:stop_duration=1")
+    base, complexo = cadeia_enquadramento(largura, altura, origem, enquadramento)
+    if not complexo:
+        base = base + ",tpad=stop_mode=clone:stop_duration=1"
     vf = montar_vf(base, extra)
+    if complexo:
+        # A cadeia já começa em [0:v]...; acrescenta tpad no fim e rotula [v].
+        video = f"{vf},tpad=stop_mode=clone:stop_duration=1[v]"
+    else:
+        video = f"[0:v]{vf}[v]"
     if tem_audio(origem):
-        fc = (f"[0:v]{vf}[v];[0:a]aresample={AUDIO_RATE},volume=0.8[o];"
+        fc = (f"{video};[0:a]aresample={AUDIO_RATE},volume=0.8[o];"
               f"[1:a]aresample={AUDIO_RATE},asplit=2[v1][v2];"
               "[o][v1]sidechaincompress=threshold=0.02:ratio=12:attack=10:release=350[d];"
               "[d][v2]amix=inputs=2:duration=longest:normalize=0[a]")
     else:
-        fc = f"[0:v]{vf}[v];[1:a]aresample={AUDIO_RATE}[a]"
+        fc = f"{video};[1:a]aresample={AUDIO_RATE}[a]"
     cmd += ["-filter_complex", fc, "-map", "[v]", "-map", "[a]", "-t", f"{dur:.3f}", *SAIDA_PADRAO, str(destino)]
     rodar(cmd, f"O corte com voz {destino.name}")
 
@@ -1512,6 +1586,10 @@ def main() -> None:
     g.add_argument("--listar-vozes", nargs="?", const="", metavar="FILTRO", help="Lista as vozes e sai.")
     g = parser.add_argument_group("visual")
     g.add_argument("--resolucao", default=RESOLUCAO_PADRAO, help="1920x1080 (horizontal) ou 1080x1920 (vertical).")
+    g.add_argument("--enquadramento", choices=["padrao", "centro", "dividido"], default="centro",
+                   help="Como adaptar vídeos 16:9 para 9:16: 'centro' (crop 9:16, padrão), "
+                        "'dividido' (2 pessoas empilhadas) ou 'padrao' (letterbox). "
+                        "Só entra em resolução vertical com fonte horizontal.")
     g.add_argument("--fonte", type=Path, default=None, help="Fonte .ttf/.otf/.ttc para títulos e tópicos.")
     g.add_argument("--ilustrar", nargs="?", const="imagem", choices=["imagem", "video"], default=None,
                    help="Fundo com imagens (padrão) ou vídeos do Pexels/Pixabay (chave no .env).")
@@ -1784,7 +1862,7 @@ def main() -> None:
                 extra = filtro_sobreposicoes(largura, altura, textfile, fonte_titulo, "topo" if ass else "base",
                                              False, ass)
                 print(f"Recortando trecho {i}/{len(plano)} com a sua voz por cima ({seg.inicio}-{seg.fim})...")
-                renderizar_corte_voz(origem, destino, largura, altura, inicio, item.b - item.a, master, item.a, extra)  # type: ignore[operator]
+                renderizar_corte_voz(origem, destino, largura, altura, inicio, item.b - item.a, master, item.a, extra, args.enquadramento)  # type: ignore[operator]
                 finais.append(destino)
                 palavras_srt += [(t_acum + a, t_acum + b, w) for a, b, w in palavras]
                 t_acum += duracao(destino)
@@ -1797,7 +1875,7 @@ def main() -> None:
             extra = filtro_sobreposicoes(largura, altura, textfile, fonte_titulo, "topo" if ass else "base",
                                          False, ass)
             print(f"Recortando trecho {i}/{len(plano)} ({seg.inicio}-{seg.fim})...")
-            renderizar_corte(origem, destino, largura, altura, inicio, fim, extra)
+            renderizar_corte(origem, destino, largura, altura, inicio, fim, extra, args.enquadramento)
         finais.append(destino)
         palavras_srt += [(t_acum + a, t_acum + b, w) for a, b, w in palavras]
         t_acum += duracao(destino)

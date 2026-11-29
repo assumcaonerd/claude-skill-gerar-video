@@ -59,6 +59,7 @@ Responda ao usuário **apenas** com:
    - `--ilustrar video`, `--provedor pexels|pixabay`
    - `--audio-continuo`, `--limpar-audio`, `--cortar-silencios`, `--modelo-whisper`, `--sem-titulos`
    - `--legendar-trechos` (legenda os cortes com faster-whisper; requer `pip install faster-whisper`)
+   - `--enquadramento centro|dividido|padrao` (em 1080x1920: recorte central, tela dividida ou letterbox)
    - `--somente-trechos`, `--cookies-navegador chrome` (se o YouTube pedir verificação), `--video-fonte`, `--duracao-quadro`, `--voz`, `--forcar`
 5. Se usar `--ilustrar`: chave gratuita em https://www.pexels.com/api/ (ou https://pixabay.com/api/docs/), na linha `PEXELS_API_KEY=` de um `.env` em `video-output/`. Sem chave, o vídeo sai com fundo liso. Os créditos ficam em `creditos.txt`.
 6. Publicação: só se o usuário pedir. Baixe `publicar.py`, `requirements-publicar.txt` e `.env.example` da mesma pasta `scripts/` do repositório. Depois:

@@ -11,6 +11,7 @@ fontes/
 scripts/fontes/
 video-output/
 exemplo/video-output/
+cortes-trabalho/
 
 # Segredos da publicação (NUNCA versionar)
 .env
