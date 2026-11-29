@@ -36,7 +36,7 @@ Quando o usuário já tem a narração gravada (a própria voz, em mp3, wav, m4a
 
 - **Só áudio** (sem `.md`): `python gerar_video.py --audio narracao.ogg`. O script transcreve com faster-whisper (idioma detectado sozinho), divide em cenas por frases e pausas, escolhe título e termo de busca de cada cena e anima as legendas com o tempo real de cada palavra.
 - **Roteiro + áudio**: `python gerar_video.py --roteiro roteiro.md --audio narracao.mp3`. Cada cena do `.md` é alinhada ao trecho falado correspondente (alinhamento aproximado das palavras, ou divisão proporcional se não casar). Os cortes e quadros do YouTube continuam entrando; por padrão a voz pausa durante o corte, e `--audio-continuo` mantém a voz por cima dele, com o áudio original abaixado.
-- `--limpar-audio` (filtro de ruído e volume em -14 LUFS), `--cortar-silencios` (encurta pausas longas) e `--modelo-whisper tiny|base|small|medium|large-v3` (padrão `small`).
+- `--limpar-audio` (filtro de ruído e volume em -14 LUFS), `--cortar-silencios` (encurta pausas longas da voz gravada e também dentro dos cortes de vídeo) e `--modelo-whisper tiny|base|small|medium|large-v3` (padrão `small`).
 - Exige `pip install faster-whisper` (pesado; só para este modo). Também gera `legendas.srt` ao lado do vídeo.
 - Você nunca ouve, transcreve nem envia o áudio: apenas entregue os comandos. O áudio fica no computador do usuário.
 
@@ -57,7 +57,7 @@ Responda ao usuário **apenas** com:
 4. Uma linha opcional com as outras flags:
    - `--estilo-legenda tiktok|impacto|classico|minimal`, `--fonte-legenda`, `--cor-destaque "#FFE600"`, `--sem-legenda`
    - `--ilustrar video`, `--provedor pexels|pixabay`
-   - `--audio-continuo`, `--limpar-audio`, `--cortar-silencios`, `--modelo-whisper`, `--sem-titulos`
+   - `--audio-continuo`, `--limpar-audio`, `--cortar-silencios` (também nos cortes de vídeo; `--silencio-min`, `--silencio-respiro`, `--silencio-limiar`), `--modelo-whisper`, `--sem-titulos`
    - `--legendar-trechos` (legenda os cortes com faster-whisper; requer `pip install faster-whisper`)
    - `--enquadramento centro|dividido|padrao` (em 1080x1920: recorte central, tela dividida ou letterbox)
    - `--somente-trechos`, `--cookies-navegador chrome` (se o YouTube pedir verificação), `--video-fonte`, `--duracao-quadro`, `--voz`, `--forcar`

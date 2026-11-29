@@ -1111,6 +1111,134 @@ def renderizar_fundo(destino: Path, largura: int, altura: int, dur: float, audio
     rodar(cmd, f"A renderização de {destino.name}")
 
 
+SILENCIO_MIN_PADRAO = 0.6
+SILENCIO_RESPIRO_PADRAO = 0.15
+SILENCIO_LIMIAR_PADRAO = -35.0
+
+
+def detectar_silencios(origem: Path, min_dur: float, limiar_db: float) -> list[tuple[float, float]]:
+    """Detecta pausas com o silencedetect do FFmpeg. Tempos em segundos a partir do início do arquivo."""
+    nulo = "NUL" if platform.system() == "Windows" else "/dev/null"
+    cmd = [
+        "ffmpeg", "-hide_banner", "-nostats",
+        "-i", str(origem), "-vn",
+        "-af", f"silencedetect=noise={limiar_db}dB:d={min_dur}",
+        "-f", "null", nulo,
+    ]
+    resultado = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
+    texto = (resultado.stderr or "") + (resultado.stdout or "")
+    if resultado.returncode != 0 and not re.search(r"silence_start:", texto):
+        aviso(f"não consegui detectar silêncios ({(resultado.stderr or '')[-300:]}). O corte fica inteiro.")
+        return []
+    silencios: list[tuple[float, float]] = []
+    inicio_s: float | None = None
+    for linha in texto.splitlines():
+        m = re.search(r"silence_start:\s*(-?\d+(?:\.\d+)?)", linha)
+        if m:
+            inicio_s = max(0.0, float(m.group(1)))
+            continue
+        m = re.search(r"silence_end:\s*(-?\d+(?:\.\d+)?)", linha)
+        if m and inicio_s is not None:
+            silencios.append((inicio_s, max(float(m.group(1)), inicio_s)))
+            inicio_s = None
+    if inicio_s is not None:
+        silencios.append((inicio_s, duracao(origem)))
+    return silencios
+
+
+def faixas_de_fala(duracao_total: float, silencios: list[tuple[float, float]],
+                   respiro: float) -> list[tuple[float, float]]:
+    """Intervalos a manter: tira silêncios longos, deixando `respiro` de cada lado."""
+    if duracao_total <= 0.04:
+        return [(0.0, max(duracao_total, 0.0))]
+    a_cortar: list[tuple[float, float]] = []
+    for ini, fim in silencios:
+        a, b = ini + respiro, fim - respiro
+        if b - a > 0.02:
+            a_cortar.append((max(0.0, a), min(duracao_total, b)))
+    if not a_cortar:
+        return [(0.0, duracao_total)]
+    mantidas: list[tuple[float, float]] = []
+    cursor = 0.0
+    for a, b in sorted(a_cortar):
+        if a > cursor + 0.04:
+            mantidas.append((cursor, a))
+        cursor = max(cursor, b)
+    if duracao_total > cursor + 0.04:
+        mantidas.append((cursor, duracao_total))
+    return mantidas or [(0.0, duracao_total)]
+
+
+def juntar_faixas_av(origem: Path, faixas: list[tuple[float, float]], destino: Path) -> None:
+    """Recorta e concatena faixas de vídeo e áudio no mesmo ritmo (um único filter_complex)."""
+    n = len(faixas)
+    if n == 0:
+        erro("Nenhuma faixa com fala sobrou depois de --cortar-silencios.")
+    tem = tem_audio(origem)
+    filtros: list[str] = []
+    elos: list[str] = []
+    for i, (a, b) in enumerate(faixas):
+        filtros.append(f"[0:v]trim=start={a:.4f}:end={b:.4f},setpts=PTS-STARTPTS[v{i}]")
+        if tem:
+            filtros.append(f"[0:a]atrim=start={a:.4f}:end={b:.4f},asetpts=PTS-STARTPTS[a{i}]")
+            elos += [f"[v{i}]", f"[a{i}]"]
+        else:
+            elos.append(f"[v{i}]")
+    if tem:
+        filtros.append(f"{''.join(elos)}concat=n={n}:v=1:a=1[v][a]")
+        mapas = ["-map", "[v]", "-map", "[a]"]
+    else:
+        filtros.append(f"{''.join(elos)}concat=n={n}:v=1:a=0[v]")
+        mapas = ["-map", "[v]"]
+    cmd = ["ffmpeg", "-y", "-loglevel", "error", "-i", str(origem),
+           "-filter_complex", ";".join(filtros), *mapas, *SAIDA_PADRAO, str(destino)]
+    rodar(cmd, "O corte dos silêncios do trecho")
+
+
+def remover_pausas_do_corte(origem: Path, inicio: str | None, fim: str | None, trabalho: Path,
+                            min_dur: float, respiro: float, limiar: float,
+                            forcar: bool) -> tuple[Path, str | None, str | None]:
+    """Tira silêncios longos de um corte (vídeo e áudio juntos). Se cortou, devolve um MP4 já enxuto sem minutagem."""
+    chave = hashlib.sha1(
+        f"{origem.resolve()}|{inicio}|{fim}|{min_dur}|{respiro}|{limiar}".encode("utf-8", errors="replace")
+    ).hexdigest()[:12]
+    destino = trabalho / f"sem_pausa_{chave}.mp4"
+    if destino.is_file() and destino.stat().st_size > 0 and not forcar:
+        print(f"Usando cache do trecho sem pausas ({destino.name})")
+        return destino, None, None
+
+    # Primeiro materializa o intervalo, para os tempos do silencedetect começarem em zero.
+    if inicio is None and fim is None:
+        bruto = origem
+    else:
+        bruto = trabalho / f"bruto_{chave}.mp4"
+        if not bruto.is_file() or bruto.stat().st_size == 0 or forcar:
+            cmd = ["ffmpeg", "-y", "-loglevel", "error"]
+            if inicio is not None:
+                cmd += ["-ss", inicio]
+            if fim is not None:
+                cmd += ["-to", fim]
+            cmd += ["-i", str(origem), *SAIDA_PADRAO, str(bruto)]
+            rodar(cmd, "A extração do trecho para cortar silêncios")
+
+    if not tem_audio(bruto):
+        aviso("o trecho não tem áudio; --cortar-silencios é ignorado neste corte.")
+        return origem, inicio, fim
+
+    dur = duracao(bruto)
+    silencios = detectar_silencios(bruto, min_dur, limiar)
+    faixas = faixas_de_fala(dur, silencios, respiro)
+    if not silencios or (len(faixas) == 1 and faixas[0][0] <= 0.02 and abs(faixas[0][1] - dur) <= 0.08):
+        print("Nenhum silêncio longo para cortar neste trecho.")
+        return origem, inicio, fim
+
+    retirado = max(0.0, dur - sum(b - a for a, b in faixas))
+    print(f"Cortando silêncios do trecho: {len(silencios)} pausa(s), cerca de {retirado:.1f} s a menos "
+          f"(mín. {min_dur:.2f}s, respiro {respiro:.2f}s, limiar {limiar:g} dB).")
+    juntar_faixas_av(bruto, faixas, destino)
+    return destino, None, None
+
+
 def renderizar_corte(origem: Path, destino: Path, largura: int, altura: int, inicio: str | None,
                      fim: str | None, extra: str, enquadramento: str = "padrao") -> None:
     # -ss antes de -i com recodificação = corte preciso no quadro (não só em keyframes).
@@ -1612,8 +1740,19 @@ def main() -> None:
                         "Padrão: a voz pausa durante o corte.")
     g.add_argument("--limpar-audio", action="store_true",
                    help="Filtro de ruído (passa-altas + afftdn) e normalização para -14 LUFS.")
-    g.add_argument("--cortar-silencios", action="store_true", help="Encurta silêncios longos da gravação.")
     g.add_argument("--sem-titulos", action="store_true", help="No modo só-áudio, não mostra títulos nas cenas.")
+    g = parser.add_argument_group("silêncios")
+    g.add_argument("--cortar-silencios", action="store_true",
+                   help="Encurta silêncios longos: na voz gravada (--audio) e também dentro dos cortes de "
+                        "vídeo (imagem e áudio no mesmo ritmo). Padrão nos cortes: pausas de mais de 0,6 s, "
+                        "deixando 0,15 s de respiro.")
+    g.add_argument("--silencio-min", type=float, default=SILENCIO_MIN_PADRAO, metavar="SEG",
+                   help=f"Duração mínima (s) de um silêncio para ser cortado nos trechos de vídeo (padrão: {SILENCIO_MIN_PADRAO}).")
+    g.add_argument("--silencio-respiro", type=float, default=SILENCIO_RESPIRO_PADRAO, metavar="SEG",
+                   help=f"Segundos de silêncio mantidos no começo e no fim de cada pausa (padrão: {SILENCIO_RESPIRO_PADRAO}).")
+    g.add_argument("--silencio-limiar", type=float, default=SILENCIO_LIMIAR_PADRAO, metavar="DB",
+                   help=f"Limiar em dB do silencedetect nos cortes (padrão: {SILENCIO_LIMIAR_PADRAO:g}). "
+                        "Em ambientes ruidosos, tente -30 ou -25.")
     g = parser.add_argument_group("vídeos-fonte")
     g.add_argument("--video-fonte", type=Path, default=None,
                    help="Vídeo local usado em todas as minutagens e quadros, em vez do YouTube.")
@@ -1637,8 +1776,10 @@ def main() -> None:
         if not audio_arq.is_file():
             erro(f"Áudio não encontrado: {audio_arq}")
         exigir_whisper()
-    elif args.audio_continuo or args.limpar_audio or args.cortar_silencios:
-        erro("--audio-continuo, --limpar-audio e --cortar-silencios só funcionam com --audio arquivo.")
+    elif args.audio_continuo or args.limpar_audio:
+        erro("--audio-continuo e --limpar-audio só funcionam com --audio arquivo.")
+    if args.silencio_min <= 0 or args.silencio_respiro < 0:
+        erro("--silencio-min deve ser maior que 0 e --silencio-respiro não pode ser negativo.")
     if args.roteiro is None and "__ROTEIRO__" not in str(DEFAULT_ROTEIRO):
         args.roteiro = DEFAULT_ROTEIRO
     if args.roteiro is None and audio_arq is None:
@@ -1855,6 +1996,13 @@ def main() -> None:
             else:
                 origem, inicio, fim = origem_de(seg), seg.inicio, seg.fim
             ass = None
+            if item.janela and master is not None and args.cortar_silencios:
+                aviso("--cortar-silencios não é aplicado em cortes com a voz por cima "
+                      "(--audio-continuo), para não dessincronizar a narração.")
+            elif args.cortar_silencios:
+                origem, inicio, fim = remover_pausas_do_corte(
+                    origem, inicio, fim, trabalho,
+                    args.silencio_min, args.silencio_respiro, args.silencio_limiar, args.forcar)
             if item.janela and master is not None:  # voz gravada por cima do corte
                 palavras = palavras_do_trecho(palavras_audio, item.a, item.b)  # type: ignore[arg-type]
                 ass = gerar_ass(palavras, largura, altura, estilo, familia_legenda, cor,
@@ -1874,7 +2022,9 @@ def main() -> None:
                                 trabalho / f"legenda_{i:03d}.ass", dur_corte) if palavras else None
             extra = filtro_sobreposicoes(largura, altura, textfile, fonte_titulo, "topo" if ass else "base",
                                          False, ass)
-            print(f"Recortando trecho {i}/{len(plano)} ({seg.inicio}-{seg.fim})...")
+            faixa = f"{inicio}-{fim}" if inicio and fim else (
+                f"{seg.inicio}-{seg.fim}, sem pausas" if args.cortar_silencios else f"{seg.inicio}-{seg.fim}")
+            print(f"Recortando trecho {i}/{len(plano)} ({faixa})...")
             renderizar_corte(origem, destino, largura, altura, inicio, fim, extra, args.enquadramento)
         finais.append(destino)
         palavras_srt += [(t_acum + a, t_acum + b, w) for a, b, w in palavras]

@@ -59,15 +59,19 @@ Após a aprovação:
    python scripts/curadoria.py gerar-mds --fonte "FONTE_DO_USUARIO" --cortes-json cortes-trabalho/aprovados.json --saida cortes-trabalho
    ```
 
+   Sempre coloque a fonte e os caminhos entre aspas, sobretudo no Windows, se o nome tiver espaço, emoji ou colchetes (`"C:\Videos\Escola Bíblica [EBD] 📖.mp4"`). Os scripts usam `pathlib` e não passam pelo shell.
+
    Isso grava `cortes-trabalho/corte_01.md`, `corte_02.md`, etc. Cada arquivo já vem no formato que o `gerar_video.py` entende: um título, a fonte (`https://...` ou `fonte: arquivo.mp4`) e o intervalo `início-fim`. A transcrição do trecho vai só num comentário HTML, para não virar narração em TTS.
 
 3. Para cada `corte_NN.md` gerado, entregue o `gerar_video.py` com legendas no áudio original e, no YouTube, download só dos trechos:
 
    ```bash
-   python scripts/gerar_video.py --roteiro cortes-trabalho/corte_01.md --resolucao 1080x1920 --enquadramento ENQUADRAMENTO --legendar-trechos --estilo-legenda tiktok --somente-trechos
+   python scripts/gerar_video.py --roteiro "cortes-trabalho/corte_01.md" --resolucao 1080x1920 --enquadramento ENQUADRAMENTO --legendar-trechos --estilo-legenda tiktok --somente-trechos
    ```
 
-   Troque `corte_01.md` pelo arquivo correspondente e `ENQUADRAMENTO` por `centro` ou `dividido` (o que o usuário aprovou). `--legendar-trechos` já existe: transcreve a fala original com faster-whisper e anima as legendas (ASS). `--somente-trechos` já existe: no YouTube, baixa só o intervalo (não é uma flag de “sem TTS”; o `.md` gerado já não tem parágrafos de narração nem slides de título). O título do corte pode aparecer como faixa no vídeo.
+   Troque `corte_01.md` pelo arquivo correspondente e `ENQUADRAMENTO` por `centro` ou `dividido` (o que o usuário aprovou). Se o usuário pedir para **remover pausas ou silêncios longos** de dentro do corte, acrescente `--cortar-silencios` (e, se precisar, `--silencio-min`, `--silencio-respiro` ou `--silencio-limiar`). O script detecta as pausas, recorta vídeo e áudio no mesmo ritmo e só então transcreve para as legendas ficarem alinhadas. Padrão: silêncios de mais de 0,6 s, deixando 0,15 s de respiro.
+
+   `--legendar-trechos` transcreve a fala original com faster-whisper e anima as legendas (ASS). `--somente-trechos` no YouTube baixa só o intervalo (não é uma flag de “sem TTS”; o `.md` gerado já não tem parágrafos de narração nem slides de título). O título do corte pode aparecer como faixa no vídeo. Coloque `--roteiro` e outros caminhos entre aspas se tiverem espaço, emoji ou colchetes.
 
 4. O MP4 de cada roteiro sai em `cortes-trabalho/video-output/video_final.mp4`. Avise o usuário a copiar ou renomear esse arquivo antes de renderizar o próximo corte (a pasta de saída é a mesma e será sobrescrita). Alternativa: renderizar cada corte numa cópia do `.md` em pasta própria.
 

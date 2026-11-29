@@ -129,7 +129,10 @@ Sem `--roteiro`, o script usa o único `.md` da pasta acima de `video-output/`.
 | `--audio` | — | **Sua voz já gravada** (mp3, wav, m4a, ogg/opus ou um vídeo, usando o áudio dele). Com `--roteiro`, alinha as cenas ao áudio; sem `--roteiro`, cria as cenas sozinho. Requer faster-whisper |
 | `--audio-continuo` | desligado | A voz continua por cima dos cortes do YouTube (áudio original abaixado). Sem a opção, a voz pausa durante o corte |
 | `--limpar-audio` | desligado | Reduz ruído (passa-altas + `afftdn`) e normaliza para -14 LUFS |
-| `--cortar-silencios` | desligado | Encurta silêncios longos da gravação |
+| `--cortar-silencios` | desligado | Encurta silêncios longos da voz gravada (`--audio`) e também **dentro dos cortes de vídeo** (imagem e áudio no mesmo ritmo). Padrão nos cortes: pausas de mais de 0,6 s, com 0,15 s de respiro |
+| `--silencio-min` | `0.6` | Duração mínima (s) de um silêncio para ser cortado nos trechos de vídeo |
+| `--silencio-respiro` | `0.15` | Segundos de silêncio mantidos no começo e no fim de cada pausa |
+| `--silencio-limiar` | `-35` | Limiar em dB do `silencedetect` nos cortes. Em ambiente ruidoso, tente `-30` ou `-25` |
 | `--sem-titulos` | desligado | No modo só-áudio, não mostra o título automático de cada cena |
 | `--ilustrar [imagem\|video]` | desligado | Fundos do Pexels/Pixabay nas cenas narradas (padrão: `imagem`) |
 | `--provedor` | `auto` | `pexels`, `pixabay` ou `auto` (o primeiro com chave no `.env`) |
@@ -189,10 +192,10 @@ Cada `corte_01.md`, `corte_02.md`… já está no formato do `gerar_video.py` (t
 4. Renderize cada roteiro em 9:16, com legendas na fala original e, no YouTube, baixando só o trecho:
 
 ```bash
-python scripts/gerar_video.py --roteiro cortes-trabalho/corte_01.md --resolucao 1080x1920 --enquadramento centro --legendar-trechos --estilo-legenda tiktok --somente-trechos
+python scripts/gerar_video.py --roteiro cortes-trabalho/corte_01.md --resolucao 1080x1920 --enquadramento centro --legendar-trechos --estilo-legenda tiktok --somente-trechos --cortar-silencios
 ```
 
-O MP4 sai em `cortes-trabalho/video-output/video_final.mp4`. Copie ou renomeie esse arquivo antes de renderizar o próximo corte, senão ele é sobrescrito. `--legendar-trechos` e `--somente-trechos` já existiam no `gerar_video.py`: o primeiro transcreve o áudio original com faster-whisper e anima as legendas; o segundo faz o yt-dlp baixar só o intervalo.
+O MP4 sai em `cortes-trabalho/video-output/video_final.mp4`. Copie ou renomeie esse arquivo antes de renderizar o próximo corte, senão ele é sobrescrito. `--legendar-trechos` transcreve o áudio original (depois de cortar as pausas, se você usou `--cortar-silencios`) e anima as legendas; `--somente-trechos` faz o yt-dlp baixar só o intervalo. Coloque entre aspas os caminhos com espaço, emoji ou colchetes.
 
 ## Usar sua própria voz
 
@@ -216,7 +219,7 @@ Cada cena do `.md` é alinhada ao trecho falado correspondente: o script compara
 
 **Tratamento do áudio (opcional):**
 - `--limpar-audio`: filtro de ruído e volume uniforme (-14 LUFS, padrão das redes).
-- `--cortar-silencios`: encurta pausas longas.
+- `--cortar-silencios`: encurta pausas longas da gravação e, nos cortes de vídeo, tira silêncios de mais de 0,6 s (vídeo e áudio juntos, legendas alinhadas depois).
 
 Nos dois modos, as legendas animadas seguem a sua voz palavra por palavra e o script grava `video-output/legendas.srt` ao lado do vídeo (também nos vídeos com voz sintética). Se o `faster-whisper` não estiver instalado, o script avisa com o comando de instalação.
 
