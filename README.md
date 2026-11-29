@@ -11,6 +11,8 @@ Transforme qualquer arquivo Markdown (planos de aula, roteiros, resumos, estudos
 - 🌄 **Ilustrações automáticas** com fotos e vídeos gratuitos do Pexels ou do Pixabay, com zoom suave e créditos.
 - 🎙️ **Legendas nos cortes** (opcional), transcritas no seu computador com faster-whisper.
 - 🗣️ **Use a sua própria voz:** entregue a narração já gravada (mp3, wav, m4a, ogg do WhatsApp…), com ou sem roteiro, e o vídeo sai com cenas, ilustrações e legendas sincronizadas com a sua fala.
+- 🎥 **Cortes de lives e podcasts:** a skill `/extrair-cortes` transcreve o vídeo longo, sugere os melhores trechos e gera cortes verticais com legendas.
+- 📱 **Enquadramento 9:16:** `--enquadramento centro` (recorte central, padrão) ou `dividido` (duas pessoas empilhadas) ao transformar um 16:9 em Reels/Shorts/TikTok.
 
 ## Como funciona
 
@@ -67,16 +69,16 @@ Depois de instalar, abra um terminal novo e confira com `ffmpeg -version`.
 ```powershell
 # Windows (PowerShell)
 New-Item -ItemType Directory -Force -Path "$env:USERPROFILE\.claude\commands"
-Copy-Item ".claude\commands\gerar-video.md" "$env:USERPROFILE\.claude\commands\"
+Copy-Item ".claude\commands\*.md" "$env:USERPROFILE\.claude\commands\"
 ```
 
 ```bash
 # Linux / macOS
 mkdir -p ~/.claude/commands
-cp .claude/commands/gerar-video.md ~/.claude/commands/
+cp .claude/commands/*.md ~/.claude/commands/
 ```
 
-**Só em um projeto:** mantenha o arquivo em `.claude/commands/gerar-video.md` dentro do projeto. Quem clonar o repositório já encontra o `/gerar-video` ao abrir o `claude` ali.
+**Só em um projeto:** mantenha os arquivos em `.claude/commands/` dentro do projeto. Quem clonar o repositório já encontra o `/gerar-video` e o `/extrair-cortes` ao abrir o `claude` ali.
 
 ## Como usar
 
@@ -117,6 +119,7 @@ Sem `--roteiro`, o script usa o único `.md` da pasta acima de `video-output/`.
 | `--voz` | conforme o idioma | Voz específica, ex.: `pt-BR-FranciscaNeural` |
 | `--listar-vozes [FILTRO]` | — | Lista as vozes (ex.: `--listar-vozes es`) |
 | `--resolucao` | `1920x1080` | `1080x1920` para Reels, Shorts e TikTok |
+| `--enquadramento` | `centro` | Em resolução vertical com fonte 16:9: `centro` recorta a faixa central; `dividido` empilha as duas metades (podcast com 2 pessoas); `padrao` só reduz e coloca faixas (letterbox) |
 | `--estilo-legenda` | `tiktok` | Estilo da legenda: `tiktok`, `impacto`, `classico` ou `minimal` |
 | `--fonte-legenda` | do estilo | `poppins`, `poppins-semibold`, `montserrat`, `anton`, `bebas` ou um arquivo `.ttf/.otf` |
 | `--cor-destaque` | do estilo | Cor da palavra falada, ex.: `"#FFE600"` |
@@ -161,6 +164,35 @@ Cada cena narrada ganha um fundo buscado pelo termo de `![busca: ...]` ou do com
 Vozes padrão: `pt` → `pt-BR-AntonioNeural`, `en` → `en-US-AndrewNeural`, `es` → `es-MX-JorgeNeural`, `fr` → `fr-FR-HenriNeural`, `it` → `it-IT-DiegoNeural`, `de` → `de-DE-ChristophNeural`, `ja` → `ja-JP-KeitaNeural`. Para outras línguas, o script consulta a lista do edge-tts.
 
 **Escritas não latinas:** o script detecta a escrita do texto (japonês, chinês, coreano, árabe, hebraico, hindi, tailandês…) e procura uma fonte compatível no Windows, no macOS e no Linux. Se não achar, use `--fonte`. Árabe, hebraico e escritas indianas exigem um FFmpeg com `libharfbuzz`/`libfribidi`.
+
+## Cortes de lives e podcasts (`/extrair-cortes`)
+
+Para transformar uma live ou um podcast longo em cortes verticais (Reels, Shorts, TikTok) com legendas animadas, use a skill `/extrair-cortes` (o arquivo é [`.claude/commands/extrair-cortes.md`](.claude/commands/extrair-cortes.md)) ou rode os scripts direto.
+
+1. Transcreva a fonte. O `curadoria.py` tenta primeiro as legendas do YouTube; se não houver, ou se a fonte for um arquivo local, usa faster-whisper (`pip install faster-whisper`):
+
+```bash
+python scripts/curadoria.py transcrever --fonte "URL_OU_ARQUIVO" --saida cortes-trabalho
+```
+
+Isso gera `cortes-trabalho/transcricao_compacta.txt` (o que o Claude lê) e `transcricao.json`.
+
+2. No Claude Code, `/extrair-cortes URL_OU_ARQUIVO` lê a transcrição compacta, sugere de 3 a 5 trechos (gancho nos primeiros 3 segundos, 45s a 2min30s) e **espera a sua aprovação**, inclusive se o enquadramento é `centro` ou `dividido`.
+3. Salve os cortes aprovados em `cortes-trabalho/aprovados.json` (veja [`exemplo/aprovados-exemplo.json`](exemplo/aprovados-exemplo.json)) e gere um roteiro por corte:
+
+```bash
+python scripts/curadoria.py gerar-mds --fonte "URL_OU_ARQUIVO" --cortes-json cortes-trabalho/aprovados.json --saida cortes-trabalho
+```
+
+Cada `corte_01.md`, `corte_02.md`… já está no formato do `gerar_video.py` (título, `fonte:` ou URL, e o intervalo `início-fim`). A transcrição do trecho vai só num comentário, para não virar narração em TTS.
+
+4. Renderize cada roteiro em 9:16, com legendas na fala original e, no YouTube, baixando só o trecho:
+
+```bash
+python scripts/gerar_video.py --roteiro cortes-trabalho/corte_01.md --resolucao 1080x1920 --enquadramento centro --legendar-trechos --estilo-legenda tiktok --somente-trechos
+```
+
+O MP4 sai em `cortes-trabalho/video-output/video_final.mp4`. Copie ou renomeie esse arquivo antes de renderizar o próximo corte, senão ele é sobrescrito. `--legendar-trechos` e `--somente-trechos` já existiam no `gerar_video.py`: o primeiro transcreve o áudio original com faster-whisper e anima as legendas; o segundo faz o yt-dlp baixar só o intervalo.
 
 ## Usar sua própria voz
 
@@ -226,7 +258,8 @@ O `publicar.py` não faz o login OAuth dessas redes (exceto YouTube): você gera
 - **FFmpeg não encontrado:** instale (acima), abra um terminal novo e confira `ffmpeg -version`.
 - **yt-dlp falha ou o YouTube bloqueia:** `pip install -U yt-dlp`. Se aparecer "Sign in to confirm you're not a bot", use `--cookies-navegador chrome` (ou o seu navegador). Se continuar, baixe o vídeo legalmente e use `--video-fonte arquivo.mp4`.
 - **Legendas não aparecem:** o FFmpeg precisa de `libass` (as builds do winget, do brew e do apt já têm).
-- **Erro no `--legendar-trechos`:** `pip install faster-whisper`. O modelo é baixado na primeira vez; `--modelo-whisper tiny` é o mais leve.
+- **Erro no `--legendar-trechos` ou no `curadoria.py transcrever`:** `pip install faster-whisper`. O modelo é baixado na primeira vez; `--modelo-whisper tiny` é o mais leve.
+- **O corte vertical veio com faixas pretas:** em 1080x1920 o padrão é `--enquadramento centro`. Se quiser as duas pessoas do podcast, use `--enquadramento dividido`. Para manter o 16:9 com faixas, use `--enquadramento padrao`.
 - **Narração não é gerada:** o edge-tts precisa de internet. Confira a voz com `--listar-vozes`.
 - **Letras quadradas ou faltando:** a fonte não tem a escrita. Use `--fonte` com uma fonte Noto do idioma.
 - **Publicação recusada:** rode com `--verificar`, confira as permissões do app e se o token não expirou.

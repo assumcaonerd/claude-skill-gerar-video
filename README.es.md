@@ -11,6 +11,8 @@ Convierte cualquier archivo Markdown (planes de clase, guiones, resúmenes, apun
 - 🌄 **Ilustraciones automáticas** con fotos y videos gratuitos de Pexels o Pixabay, con zoom suave y créditos.
 - 🎙️ **Subtítulos en los cortes** (opcional), transcritos en tu computadora con faster-whisper.
 - 🗣️ **Usa tu propia voz:** entrega la narración ya grabada (mp3, wav, m4a, ogg de WhatsApp…), con o sin guion, y el video sale con escenas, ilustraciones y subtítulos sincronizados con tu voz.
+- 🎥 **Cortes de lives y podcasts:** la skill `/extrair-cortes` transcribe el video largo, sugiere los mejores momentos y genera cortes verticales con subtítulos.
+- 📱 **Encuadre 9:16:** `--enquadramento centro` (recorte central, predeterminado) o `dividido` (dos personas apiladas) al pasar de 16:9 a Reels/Shorts/TikTok.
 
 ## Cómo funciona
 
@@ -59,16 +61,16 @@ Fíjate en el detalle de la hoja en este momento.
 
 ```bash
 # Linux / macOS
-mkdir -p ~/.claude/commands && cp .claude/commands/gerar-video.md ~/.claude/commands/
+mkdir -p ~/.claude/commands && cp .claude/commands/*.md ~/.claude/commands/
 ```
 
 ```powershell
 # Windows (PowerShell)
 New-Item -ItemType Directory -Force -Path "$env:USERPROFILE\.claude\commands"
-Copy-Item ".claude\commands\gerar-video.md" "$env:USERPROFILE\.claude\commands\"
+Copy-Item ".claude\commands\*.md" "$env:USERPROFILE\.claude\commands\"
 ```
 
-Para usarla solo en un proyecto, deja el archivo en `.claude/commands/gerar-video.md` dentro de ese proyecto.
+Para usarla solo en un proyecto, deja los archivos en `.claude/commands/` dentro de ese proyecto (`/gerar-video` y `/extrair-cortes`).
 
 ## Uso
 
@@ -98,6 +100,7 @@ En Windows, descarga los archivos con `foreach ($f in "gerar_video.py","requirem
 | `--voz` | según el idioma | Voz concreta, p. ej. `es-ES-ElviraNeural` |
 | `--listar-vozes [FILTRO]` | — | Lista las voces |
 | `--resolucao` | `1920x1080` | `1080x1920` para Reels, Shorts y TikTok |
+| `--enquadramento` | `centro` | En un encuadre vertical con fuente 16:9: `centro` recorta la franja central; `dividido` apila las dos mitades (podcast con 2 personas); `padrao` solo reduce y añade bandas (letterbox) |
 | `--estilo-legenda` | `tiktok` | Estilo: `tiktok`, `impacto`, `classico`, `minimal` |
 | `--fonte-legenda` | del estilo | `poppins`, `poppins-semibold`, `montserrat`, `anton`, `bebas` o un archivo `.ttf/.otf` |
 | `--cor-destaque` | del estilo | Color de la palabra que se dice, p. ej. `"#FFE600"` |
@@ -126,6 +129,35 @@ En Windows, descarga los archivos con `foreach ($f in "gerar_video.py","requirem
 - *YouTube dice "Sign in to confirm you're not a bot":* ejecuta `pip install -U yt-dlp` y añade `--cookies-navegador chrome`. O descarga el video legalmente y usa `--video-fonte archivo.mp4`.
 - *No aparecen los subtítulos:* tu FFmpeg necesita `libass`.
 - *Faltan caracteres:* usa `--fonte` con una fuente Noto de ese idioma.
+
+## Cortes de lives y podcasts (`/extrair-cortes`)
+
+Para convertir una live o un podcast largo en cortes verticales (Reels, Shorts, TikTok) con subtítulos animados, usa la skill `/extrair-cortes` ([`.claude/commands/extrair-cortes.md`](.claude/commands/extrair-cortes.md)) o ejecuta los scripts directamente.
+
+1. Transcribe la fuente. `curadoria.py` intenta primero los subtítulos de YouTube; si no hay, o si la fuente es un archivo local, usa faster-whisper (`pip install faster-whisper`):
+
+```bash
+python scripts/curadoria.py transcrever --fonte "URL_O_ARCHIVO" --saida cortes-trabalho
+```
+
+Esto genera `cortes-trabalho/transcricao_compacta.txt` (lo que lee Claude) y `transcricao.json`.
+
+2. En Claude Code, `/extrair-cortes URL_O_ARCHIVO` lee la transcripción compacta, sugiere de 3 a 5 tramos (gancho en los primeros 3 segundos, 45s a 2min30s) y **espera tu aprobación**, incluido si el encuadre es `centro` o `dividido`.
+3. Guarda los cortes aprobados en `cortes-trabalho/aprovados.json` (véase [`exemplo/aprovados-exemplo.json`](exemplo/aprovados-exemplo.json)) y genera un guion por corte:
+
+```bash
+python scripts/curadoria.py gerar-mds --fonte "URL_O_ARCHIVO" --cortes-json cortes-trabalho/aprovados.json --saida cortes-trabalho
+```
+
+Cada `corte_01.md`, `corte_02.md`… ya está en el formato que espera `gerar_video.py` (título, `fonte:` o URL, y el intervalo `inicio-fin`). La transcripción del tramo va solo en un comentario HTML, para que no se convierta en narración TTS.
+
+4. Renderiza cada guion en 9:16, con subtítulos en el audio original y, en YouTube, descargando solo el tramo:
+
+```bash
+python scripts/gerar_video.py --roteiro cortes-trabalho/corte_01.md --resolucao 1080x1920 --enquadramento centro --legendar-trechos --estilo-legenda tiktok --somente-trechos
+```
+
+El MP4 sale en `cortes-trabalho/video-output/video_final.mp4`. Cópialo o cámbiale el nombre antes de renderizar el siguiente corte, o se sobrescribirá. `--legendar-trechos` y `--somente-trechos` ya existían en `gerar_video.py`: el primero transcribe el audio original con faster-whisper y anima los subtítulos; el segundo hace que yt-dlp descargue solo el intervalo.
 
 ## Usa tu propia voz
 

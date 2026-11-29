@@ -11,6 +11,8 @@ Turn any Markdown file (lesson plans, scripts, summaries, study notes) into a dy
 - 🌄 **Automatic illustrations** from free Pexels or Pixabay photos and videos, with a gentle zoom and credits.
 - 🎙️ **Captions on clips** (optional), transcribed on your computer with faster-whisper.
 - 🗣️ **Use your own voice:** supply narration you already recorded (mp3, wav, m4a, WhatsApp ogg…), with or without a script, and get scenes, illustrations and captions synced to your speech.
+- 🎥 **Clips from lives and podcasts:** the `/extrair-cortes` skill transcribes a long video, suggests the best moments and renders vertical cuts with captions.
+- 📱 **9:16 framing:** `--enquadramento centro` (center crop, default) or `dividido` (two people stacked) when turning a 16:9 source into Reels/Shorts/TikTok.
 
 ## How it works
 
@@ -59,16 +61,16 @@ Notice the leaf detail at this moment.
 
 ```bash
 # Linux / macOS
-mkdir -p ~/.claude/commands && cp .claude/commands/gerar-video.md ~/.claude/commands/
+mkdir -p ~/.claude/commands && cp .claude/commands/*.md ~/.claude/commands/
 ```
 
 ```powershell
 # Windows (PowerShell)
 New-Item -ItemType Directory -Force -Path "$env:USERPROFILE\.claude\commands"
-Copy-Item ".claude\commands\gerar-video.md" "$env:USERPROFILE\.claude\commands\"
+Copy-Item ".claude\commands\*.md" "$env:USERPROFILE\.claude\commands\"
 ```
 
-To use it in a single project, keep the file at `.claude/commands/gerar-video.md` inside that project.
+To use it in a single project, keep the files in `.claude/commands/` inside that project (`/gerar-video` and `/extrair-cortes`).
 
 ## Usage
 
@@ -98,6 +100,7 @@ On Windows, download the files with `foreach ($f in "gerar_video.py","requiremen
 | `--voz` | per language | A specific voice, e.g. `en-US-JennyNeural` |
 | `--listar-vozes [FILTER]` | — | List voices |
 | `--resolucao` | `1920x1080` | `1080x1920` for Reels, Shorts and TikTok |
+| `--enquadramento` | `centro` | On a vertical frame with a 16:9 source: `centro` center-crops; `dividido` stacks the left and right halves (two-person podcast); `padrao` letterboxes |
 | `--estilo-legenda` | `tiktok` | Caption style: `tiktok`, `impacto`, `classico`, `minimal` |
 | `--fonte-legenda` | from the style | `poppins`, `poppins-semibold`, `montserrat`, `anton`, `bebas`, or a `.ttf/.otf` file |
 | `--cor-destaque` | from the style | Colour of the spoken word, e.g. `"#FFE600"` |
@@ -126,6 +129,35 @@ On Windows, download the files with `foreach ($f in "gerar_video.py","requiremen
 - *YouTube says "Sign in to confirm you're not a bot":* run `pip install -U yt-dlp` and add `--cookies-navegador chrome`. Or download the video legally and use `--video-fonte file.mp4`.
 - *Captions are missing:* your FFmpeg needs `libass`.
 - *Glyphs are missing:* use `--fonte` with a Noto font for that language.
+
+## Clips from lives and podcasts (`/extrair-cortes`)
+
+To turn a long live or podcast into vertical clips (Reels, Shorts, TikTok) with animated captions, use the `/extrair-cortes` skill ([`.claude/commands/extrair-cortes.md`](.claude/commands/extrair-cortes.md)) or run the scripts directly.
+
+1. Transcribe the source. `curadoria.py` first tries YouTube captions; if there are none, or if the source is a local file, it uses faster-whisper (`pip install faster-whisper`):
+
+```bash
+python scripts/curadoria.py transcrever --fonte "URL_OR_FILE" --saida cortes-trabalho
+```
+
+This writes `cortes-trabalho/transcricao_compacta.txt` (what Claude reads) and `transcricao.json`.
+
+2. In Claude Code, `/extrair-cortes URL_OR_FILE` reads the compact transcript, suggests 3 to 5 clips (a hook in the first 3 seconds, 45s to 2m30s) and **waits for your approval**, including whether framing should be `centro` or `dividido`.
+3. Save the approved clips as `cortes-trabalho/aprovados.json` (see [`exemplo/aprovados-exemplo.json`](exemplo/aprovados-exemplo.json)) and generate one script per clip:
+
+```bash
+python scripts/curadoria.py gerar-mds --fonte "URL_OR_FILE" --cortes-json cortes-trabalho/aprovados.json --saida cortes-trabalho
+```
+
+Each `corte_01.md`, `corte_02.md`… is already in the format `gerar_video.py` expects (a heading, `fonte:` or a URL, and the `start-end` range). The clip's transcript is only an HTML comment, so it does not become TTS narration.
+
+4. Render each script at 9:16, captioning the original speech and, on YouTube, downloading only that range:
+
+```bash
+python scripts/gerar_video.py --roteiro cortes-trabalho/corte_01.md --resolucao 1080x1920 --enquadramento centro --legendar-trechos --estilo-legenda tiktok --somente-trechos
+```
+
+The MP4 is written to `cortes-trabalho/video-output/video_final.mp4`. Copy or rename it before rendering the next clip, or it will be overwritten. `--legendar-trechos` and `--somente-trechos` already existed in `gerar_video.py`: the first transcribes the original audio with faster-whisper and animates the captions; the second makes yt-dlp download only the range.
 
 ## Use your own voice
 
